@@ -18,6 +18,7 @@ from agents.modeller import ModellerAgent
 from agents.reporter import ReporterAgent
 from core.data import DEFAULT_MAX_ROWS, maybe_sample_rows, split_train_test
 from core.pipeline import evaluate_once_on_test
+from core.predict import build_input_schema
 from core.schemas import RunState, UserOverrides
 
 MAX_LEAKAGE_RETRIES = 2
@@ -201,7 +202,15 @@ class Orchestrator:
         )
         notify()
 
-        # 7. Reporter
+        # 7. Capture input schema from training data ONLY (for safe new-data validation & forms)
+        state.input_schema = build_input_schema(
+            X_train=X_train,
+            features=state.features,
+            numeric_text_cols=active_num_text,
+            date_cols=active_dates,
+        )
+
+        # 8. Reporter
         self.reporter.run(state)
         notify()
 

@@ -18,6 +18,7 @@ from sklearn.ensemble import (
     RandomForestRegressor,
 )
 from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import f1_score, mean_absolute_error, roc_auc_score
 from sklearn.model_selection import (
@@ -573,8 +574,15 @@ def extract_feature_importances(
     fitted_pipeline: Pipeline,
     X_columns: list[str],
     top_n: int = 15,
+    X_train: pd.DataFrame | None = None,
+    y_train: pd.Series | None = None,
+    task: TaskType | None = None,
+    random_state: int = 42,
 ) -> list[dict[str, Any]]:
-    """Extract readable feature importances from the fitted pipeline, aggregated back to raw columns."""
+    """Extract readable feature importances, falling back to permutation importance on training data.
+
+    Always returns a sorted list of {"feature", "importance", "method"} dicts (normalized to sum to 1).
+    """
     model = fitted_pipeline.named_steps.get("model")
     pre = fitted_pipeline.named_steps.get("preprocess")
     if model is None or pre is None:
@@ -587,36 +595,70 @@ def extract_feature_importances(
         coef = np.asarray(model.coef_, dtype=float)
         raw_importances = np.mean(np.abs(coef), axis=0) if coef.ndim > 1 else np.abs(coef)
 
-    if raw_importances is None or raw_importances.size == 0:
-        return []
+    if raw_importances is not None and raw_importances.size > 0:
+        names: list[str] = []
+        for name, transformer, cols in pre.transformers_:
+            if name == "remainder" or not cols:
+                continue
+            if name == "cat":
+                ohe = transformer.named_steps.get("onehot")
+                if ohe is not None and hasattr(ohe, "get_feature_names_out"):
+                    try:
+                        names.extend(list(ohe.get_feature_names_out(cols)))
+                        continue
+                    except Exception:
+                        pass
+                names.extend([f"{c}" for c in cols])
+            elif name == "date":
+                for c in cols:
+                    for suffix in ("year", "month", "day", "dayofweek", "is_weekend", "ordinal_day"):
+                        names.append(f"{c}__{suffix}")
+            else:
+                names.extend(list(cols))
 
-    names: list[str] = []
-    for name, transformer, cols in pre.transformers_:
-        if name == "remainder" or not cols:
-            continue
-        if name == "cat":
-            ohe = transformer.named_steps.get("onehot")
-            if ohe is not None and hasattr(ohe, "get_feature_names_out"):
-                try:
-                    names.extend(list(ohe.get_feature_names_out(cols)))
-                    continue
-                except Exception:
-                    pass
-            names.extend([f"{c}" for c in cols])
-        elif name == "date":
-            for c in cols:
-                for suffix in ("year", "month", "day", "dayofweek", "is_weekend", "ordinal_day"):
-                    names.append(f"{c}__{suffix}")
+        if len(names) != len(raw_importances):
+            names = [f"feature_{i}" for i in range(len(raw_importances))]
+
+        pairs = sorted(zip(names, raw_importances), key=lambda x: abs(x[1]), reverse=True)
+        total = float(sum(abs(v) for _, v in pairs)) or 1.0
+        return [
+            {"feature": str(n), "importance": round(float(abs(v) / total), 5), "method": "model_native"}
+            for n, v in pairs[:top_n]
+        ]
+
+    # Fallback for estimators without native feature_importances_ / coef_ (e.g. HistGradientBoosting*)
+    if X_train is not None and y_train is not None and task is not None and len(X_train) >= 10:
+        scoring, _, _ = get_metric_config(task)
+        if len(X_train) > 1000:
+            sample_idx = X_train.sample(n=1000, random_state=random_state).index
+            X_eval = X_train.loc[sample_idx]
+            y_eval = y_train.loc[sample_idx]
         else:
-            names.extend(list(cols))
+            X_eval = X_train
+            y_eval = y_train
+        try:
+            perm = permutation_importance(
+                fitted_pipeline,
+                X_eval,
+                y_eval,
+                scoring=scoring,
+                n_repeats=5,
+                random_state=random_state,
+                n_jobs=1,
+            )
+            vals = np.maximum(perm.importances_mean, 0.0)
+            col_names = list(X_eval.columns) if len(X_eval.columns) == len(vals) else list(X_columns)
+            if len(col_names) != len(vals):
+                return []
+            pairs = sorted(zip(col_names, vals), key=lambda x: x[1], reverse=True)
+            total = float(sum(v for _, v in pairs))
+            if total <= 0:
+                return []
+            return [
+                {"feature": str(n), "importance": round(float(v / total), 5), "method": "permutation_training"}
+                for n, v in pairs[:top_n]
+            ]
+        except Exception:
+            return []
 
-    if len(names) != len(raw_importances):
-        names = [f"feature_{i}" for i in range(len(raw_importances))]
-
-    # Map back to concise sorted list
-    pairs = sorted(zip(names, raw_importances), key=lambda x: abs(x[1]), reverse=True)
-    total = float(sum(abs(v) for _, v in pairs)) or 1.0
-    return [
-        {"feature": str(n), "importance": round(float(abs(v) / total), 5)}
-        for n, v in pairs[:top_n]
-    ]
+    return []

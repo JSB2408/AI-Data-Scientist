@@ -224,8 +224,13 @@ def make_feature_importance_figure(state: RunState) -> plt.Figure | None:
     vals = [it["importance"] for it in items]
     fig, ax = plt.subplots(figsize=(7.2, max(3.0, 0.32 * len(items) + 1.0)))
     ax.barh(labels, vals, color="#0f766e")
+    method_label = (
+        "permutation importance, training data"
+        if state.feature_importance_method == "permutation_training"
+        else "model-native, training data"
+    )
     ax.set_xlabel("Relative importance")
-    ax.set_title("Top Features (fitted on training data)", fontsize=11)
+    ax.set_title(f"Top Predicted-Driver Features ({method_label})", fontsize=10.5)
     ax.grid(axis="x", alpha=0.25)
     fig.tight_layout()
     return fig

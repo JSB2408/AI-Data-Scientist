@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
+import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -16,11 +17,28 @@ from core.data import (
     detect_date_columns,
     load_table,
 )
+from core.diagnostics import (
+    build_diagnostics_insights,
+    compute_binary_oof_proba,
+    compute_error_slices,
+    compute_multiclass_metrics,
+    compute_regression_metrics,
+    compute_threshold_metrics,
+    find_optimal_thresholds,
+    get_binary_classes_and_proba,
+    make_confusion_matrix_figure,
+    make_error_slices_figure,
+    make_prediction_output_figure,
+    make_regression_diagnostics_figure,
+    make_roc_pr_curves_figure,
+    make_threshold_tradeoff_figure,
+)
 from core.export import (
     export_markdown_report,
     generate_training_script,
     serialize_model_joblib,
 )
+from core.predict import predict_dataframe
 from core.report import (
     make_cv_comparison_figure,
     make_feature_importance_figure,
@@ -50,6 +68,12 @@ def _llm_status_label() -> tuple[bool, str]:
     return False, "Rule-based fallback mode (no API key needed)"
 
 
+def _show_pyplot(fig: plt.Figure | None) -> None:
+    if fig is not None:
+        st.pyplot(fig, width="stretch")
+        plt.close(fig)
+
+
 def _render_decision_log(state: RunState) -> None:
     if not state.decision_log:
         st.caption("Waiting for agents to start...")
@@ -64,6 +88,363 @@ def _render_decision_log(state: RunState) -> None:
         for e in state.decision_log
     ]
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+
+
+def _get_cached_oof(artifact: RunArtifact):
+    """Compute binary training OOF probabilities once per run for leakage-free threshold tuning."""
+    state = artifact.state
+    run_key = f"{state.dataset_name}|{state.target}|{state.best_model}|{state.train_rows}|{len(state.features)}|{state.random_state}"
+    if st.session_state.get("_oof_key") != run_key:
+        st.session_state["_oof_key"] = run_key
+        st.session_state["_oof_result"] = compute_binary_oof_proba(
+            artifact.pipeline,
+            artifact.X_train[state.features],
+            artifact.y_train,
+            split_strategy=state.split_strategy,
+            random_state=state.random_state,
+        )
+    return st.session_state.get("_oof_result")
+
+
+def _top_raw_feature(state: RunState) -> str | None:
+    for item in state.feature_importances:
+        name = str(item.get("feature", ""))
+        if name in state.features:
+            return name
+        for feat in state.features:
+            if name.startswith(f"{feat}_") or name.startswith(f"{feat}__"):
+                return feat
+    return state.features[0] if state.features else None
+
+
+def _render_diagnostics_tab(artifact: RunArtifact) -> float:
+    """Render post-selection diagnostics, threshold tuning, and worst-slice error analysis.
+
+    Returns the active binary decision threshold (0.5 for non-binary tasks).
+    """
+    state = artifact.state
+    X_test_f = artifact.X_test[state.features]
+    y_test = artifact.y_test
+    active_threshold = 0.5
+
+    st.subheader("Post-Selection Diagnostics & Error Analysis")
+    st.caption(
+        "Read-only holdout inspection after model selection. Binary threshold recommendations "
+        "are computed strictly from training out-of-fold cross-validation — never from the test set."
+    )
+
+    if state.task == "binary":
+        classes, pos_label, test_proba = get_binary_classes_and_proba(artifact.pipeline, X_test_f)
+        oof = _get_cached_oof(artifact)
+
+        st.markdown("#### Decision Threshold & Business Cost Tuning")
+        tc1, tc2, tc3 = st.columns([2, 1, 1])
+        with tc1:
+            objective = st.selectbox(
+                "Optimize threshold for (using training OOF CV)",
+                options=["F1 score", "Minimum cost", "Precision (recall ≥ 25%)", "Recall (precision ≥ 25%)"],
+            )
+        with tc2:
+            fp_cost = st.number_input("False Positive cost", min_value=0.1, max_value=1000.0, value=1.0, step=0.5)
+        with tc3:
+            fn_cost = st.number_input("False Negative cost", min_value=0.1, max_value=1000.0, value=1.0, step=0.5)
+
+        recommended_thr = 0.5
+        if oof is not None:
+            _, oof_pos_label, oof_proba, oof_y = oof
+            recs = find_optimal_thresholds(oof_y, oof_proba, oof_pos_label, fp_cost=fp_cost, fn_cost=fn_cost)
+            obj_key = {
+                "F1 score": "f1",
+                "Minimum cost": "min_cost",
+                "Precision (recall ≥ 25%)": "precision",
+                "Recall (precision ≥ 25%)": "recall",
+            }[objective]
+            recommended_thr = recs[obj_key]["threshold"]
+            st.caption(
+                f"Training OOF recommendation — **F1:** `{recs['f1']['threshold']:.2f}` "
+                f"| **Min cost:** `{recs['min_cost']['threshold']:.2f}` "
+                f"| **Precision:** `{recs['precision']['threshold']:.2f}` "
+                f"| **Recall:** `{recs['recall']['threshold']:.2f}`"
+            )
+
+        active_threshold = st.slider(
+            f"Decision threshold for positive class '{pos_label}' (also applied in Predict tab)",
+            min_value=0.05,
+            max_value=0.95,
+            value=float(recommended_thr),
+            step=0.01,
+        )
+
+        metrics = compute_threshold_metrics(
+            y_test, test_proba, pos_label, threshold=active_threshold, fp_cost=fp_cost, fn_cost=fn_cost
+        )
+        neg_label = classes[0] if len(classes) > 1 else f"not_{pos_label}"
+        test_preds = pd.Series(
+            [pos_label if p >= active_threshold else neg_label for p in test_proba]
+        ).to_numpy()
+
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Precision", f"{metrics['precision']:.3f}")
+        m2.metric("Recall", f"{metrics['recall']:.3f}")
+        m3.metric("F1 Score", f"{metrics['f1']:.3f}")
+        m4.metric("Accuracy", f"{metrics['accuracy']:.3f}")
+        m5.metric("PR AUC", f"{metrics['pr_auc']:.3f}" if metrics["pr_auc"] is not None else "—")
+        m6.metric("Total Cost", f"{metrics['total_cost']:g}")
+
+        cm_arr = [[metrics["tn"], metrics["fp"]], [metrics["fn"], metrics["tp"]]]
+        import numpy as np
+
+        left, right = st.columns([1, 1.6])
+        with left:
+            _show_pyplot(
+                make_confusion_matrix_figure(
+                    np.asarray(cm_arr),
+                    labels=[neg_label, pos_label],
+                    title=f"Confusion Matrix (thr = {active_threshold:.2f})",
+                )
+            )
+        with right:
+            _show_pyplot(
+                make_roc_pr_curves_figure(y_test, test_proba, pos_label, threshold=active_threshold)
+            )
+
+        if oof is not None:
+            _, oof_pos_label, oof_proba, oof_y = oof
+            _show_pyplot(
+                make_threshold_tradeoff_figure(
+                    oof_y, oof_proba, oof_pos_label,
+                    selected_threshold=active_threshold,
+                    fp_cost=fp_cost,
+                    fn_cost=fn_cost,
+                )
+            )
+
+        slices_df, overall_err = compute_error_slices(
+            X_test_f, y_test, test_preds, task="binary",
+            features=state.features, y_proba=test_proba, pos_label=pos_label,
+        )
+        diag_insights = build_diagnostics_insights(
+            state, metrics, slices_df, overall_err, recommended_threshold=recommended_thr
+        )
+
+    elif state.task == "multiclass":
+        test_preds = artifact.pipeline.predict(X_test_f)
+        metrics = compute_multiclass_metrics(y_test, test_preds, state.classes)
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Accuracy", f"{metrics['accuracy']:.3f}")
+        m2.metric("Macro F1", f"{metrics['macro_f1']:.3f}")
+        m3.metric("Weighted F1", f"{metrics['weighted_f1']:.3f}")
+
+        left, right = st.columns(2)
+        with left:
+            _show_pyplot(
+                make_confusion_matrix_figure(
+                    metrics["confusion_matrix"],
+                    labels=metrics["labels"],
+                    title="Multiclass Confusion Matrix (Holdout Test)",
+                )
+            )
+        with right:
+            st.markdown("#### Per-Class Performance")
+            st.dataframe(pd.DataFrame(metrics["per_class"]), width="stretch", hide_index=True)
+
+        slices_df, overall_err = compute_error_slices(
+            X_test_f, y_test, test_preds, task="multiclass", features=state.features
+        )
+        diag_insights = build_diagnostics_insights(state, metrics, slices_df, overall_err)
+
+    else:
+        test_preds = artifact.pipeline.predict(X_test_f)
+        metrics = compute_regression_metrics(y_test, test_preds)
+
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("MAE", f"{metrics['mae']:.3f}")
+        m2.metric("RMSE", f"{metrics['rmse']:.3f}")
+        m3.metric("R²", f"{metrics['r2']:.3f}" if metrics["r2"] is not None else "—")
+        m4.metric("MAPE", f"{metrics['mape']:.1f}%" if metrics["mape"] is not None else "—")
+        m5.metric("Median AE", f"{metrics['median_ae']:.3f}")
+        m6.metric("Mean Bias", f"{metrics['mean_bias']:+.3f}")
+
+        _show_pyplot(make_regression_diagnostics_figure(metrics))
+
+        slices_df, overall_err = compute_error_slices(
+            X_test_f, y_test, test_preds, task="regression", features=state.features
+        )
+        diag_insights = build_diagnostics_insights(state, metrics, slices_df, overall_err)
+
+    if diag_insights:
+        st.markdown("#### Diagnostic Insights")
+        for line in diag_insights:
+            st.markdown(f"- {line}")
+
+    st.markdown("#### Worst-Slice Error Analysis")
+    if slices_df.empty:
+        st.caption("Not enough rows per subgroup on the holdout split to compute slice comparisons.")
+    else:
+        err_label = "MAE" if state.task == "regression" else "Error rate"
+        _show_pyplot(make_error_slices_figure(slices_df, overall_err, error_label=err_label))
+        with st.expander("Subgroup Error Table", expanded=False):
+            st.dataframe(slices_df, width="stretch", hide_index=True)
+
+    return active_threshold
+
+
+def _render_predict_tab(artifact: RunArtifact, active_threshold: float) -> None:
+    state = artifact.state
+    schema = state.input_schema
+    features = list(schema.get("features", state.features))
+    col_specs = schema.get("columns", {})
+
+    st.subheader("Predict on New Data")
+    if state.task == "binary":
+        st.caption(
+            f"Using decision threshold **`{active_threshold:.2f}`** "
+            "(adjust it anytime in the **Diagnostics & Error Analysis** tab)."
+        )
+    else:
+        st.caption("Validate incoming features against the training schema and score new rows instantly.")
+
+    sub_batch, sub_single = st.tabs(["Batch Upload (CSV / Excel)", "Single-Row Prediction Form"])
+
+    with sub_batch:
+        scoring_file = st.file_uploader(
+            "Upload new rows to predict (CSV or Excel)",
+            type=["csv", "xlsx", "xls"],
+            key="scoring_uploader",
+        )
+        st.caption(f"Required columns ({len(features)}): " + ", ".join(f"`{c}`" for c in features))
+
+        if scoring_file is not None:
+            try:
+                df_new = _cached_load_table(scoring_file.getvalue(), scoring_file.name)
+                scored_df, summary, warnings, _ = predict_dataframe(
+                    artifact.pipeline,
+                    df_new,
+                    state=state,
+                    schema=schema,
+                    threshold=active_threshold,
+                )
+            except DataValidationError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error(
+                    "Could not generate predictions for the uploaded file. "
+                    "Please check that column types match the training dataset."
+                )
+            else:
+                st.success(f"Scored **{summary['rows_scored']:,}** rows from `{scoring_file.name}`.")
+                for w in warnings:
+                    st.warning(w)
+
+                # Output summary KPIs
+                if state.task in ("binary", "multiclass"):
+                    k1, k2, k3 = st.columns(3)
+                    k1.metric("Rows Scored", f"{summary['rows_scored']:,}")
+                    k2.metric(
+                        "Avg Confidence",
+                        f"{summary['avg_confidence']:.1%}" if summary.get("avg_confidence") is not None else "—",
+                    )
+                    k3.metric("Low-Confidence Rows", f"{summary.get('low_confidence_rows', 0):,}")
+                    st.caption(
+                        "Predicted class counts: "
+                        + ", ".join(f"**{k}**: {v:,}" for k, v in summary["predicted_counts"].items())
+                    )
+                else:
+                    k1, k2, k3, k4 = st.columns(4)
+                    k1.metric("Rows Scored", f"{summary['rows_scored']:,}")
+                    k2.metric("Mean Prediction", f"{summary['mean']:.3f}")
+                    k3.metric("Median Prediction", f"{summary['median']:.3f}")
+                    k4.metric("Range", f"{summary['min']:.2f} → {summary['max']:.2f}")
+
+                _show_pyplot(
+                    make_prediction_output_figure(
+                        scored_df, state=state, top_feature=_top_raw_feature(state)
+                    )
+                )
+                st.dataframe(scored_df.head(50), width="stretch", hide_index=True)
+
+                csv_bytes = scored_df.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "Download Predictions (.csv)",
+                    data=csv_bytes,
+                    file_name=f"predictions_{state.target}.csv",
+                    mime="text/csv",
+                    width="stretch",
+                )
+
+    with sub_single:
+        with st.form("single_row_predict_form"):
+            inputs: dict[str, object] = {}
+            grid_cols = st.columns(2)
+            for idx, feat in enumerate(features):
+                spec = col_specs.get(feat, {})
+                role = spec.get("role", "categorical")
+                with grid_cols[idx % 2]:
+                    if role == "numeric":
+                        default_val = float(spec.get("default", 0.0))
+                        inputs[feat] = st.number_input(
+                            f"{feat}",
+                            value=default_val,
+                            help=f"Training range: [{spec.get('min')}, {spec.get('max')}]",
+                            key=f"sr_{feat}",
+                        )
+                    elif role == "numeric_text":
+                        inputs[feat] = st.text_input(
+                            f"{feat} (numeric text)",
+                            value=str(spec.get("default", "0")),
+                            help=f"Training numeric range: [{spec.get('min')}, {spec.get('max')}]",
+                            key=f"sr_{feat}",
+                        )
+                    elif role == "date":
+                        inputs[feat] = st.text_input(
+                            f"{feat} (YYYY-MM-DD)",
+                            value=str(spec.get("default", "2025-01-01")),
+                            help=f"Training dates: {spec.get('min')} to {spec.get('max')}",
+                            key=f"sr_{feat}",
+                        )
+                    else:
+                        cats = list(spec.get("categories", ["missing"]))
+                        if not cats:
+                            cats = ["missing"]
+                        inputs[feat] = st.selectbox(
+                            f"{feat}",
+                            options=cats,
+                            index=0,
+                            key=f"sr_{feat}",
+                        )
+            submitted = st.form_submit_button("Predict Single Row", type="primary", width="stretch")
+
+        if submitted:
+            try:
+                single_df = pd.DataFrame([inputs])
+                scored_one, _, warn_one, _ = predict_dataframe(
+                    artifact.pipeline, single_df, state=state, schema=schema, threshold=active_threshold
+                )
+            except Exception:
+                st.error("Unable to score this row. Please check the entered values.")
+            else:
+                for w in warn_one:
+                    st.warning(w)
+                row = scored_one.iloc[0]
+                pred_val = row[f"predicted_{state.target}"]
+                if state.task in ("binary", "multiclass"):
+                    conf = row["confidence"] if "confidence" in row else None
+                    st.success(
+                        f"**Predicted `{state.target}`:** **`{pred_val}`**"
+                        + (f"  ·  **Confidence:** {float(conf):.1%}" if conf is not None else "")
+                    )
+                    prob_cols = [c for c in scored_one.columns if c.startswith("prob_")]
+                    if prob_cols:
+                        prob_df = pd.DataFrame(
+                            {
+                                "Class": [c.replace("prob_", "") for c in prob_cols],
+                                "Probability": [float(row[c]) for c in prob_cols],
+                            }
+                        ).set_index("Class")
+                        st.bar_chart(prob_df, width="stretch")
+                else:
+                    st.success(f"**Predicted `{state.target}`:** **`{float(pred_val):,.4f}`**")
 
 
 def _render_results(artifact: RunArtifact) -> None:
@@ -105,9 +486,11 @@ def _render_results(artifact: RunArtifact) -> None:
     tabs = st.tabs(
         [
             "Summary & Charts",
+            "Diagnostics & Error Analysis",
+            "Predict on New Data",
             f"Leakage Audit ({len(state.audit_findings)})",
             "Decision Log",
-            "Dropped Columns & Model Card",
+            "Dropped & Model Card",
             "Downloads",
         ]
     )
@@ -124,16 +507,18 @@ def _render_results(artifact: RunArtifact) -> None:
 
         col_a, col_b = st.columns(2)
         with col_a:
-            cv_fig = make_cv_comparison_figure(state)
-            if cv_fig is not None:
-                st.pyplot(cv_fig, width="stretch")
+            _show_pyplot(make_cv_comparison_figure(state))
         with col_b:
             imp_fig = make_feature_importance_figure(state)
             if imp_fig is not None:
-                st.pyplot(imp_fig, width="stretch")
+                _show_pyplot(imp_fig)
+                if state.feature_importance_method == "permutation_training":
+                    st.caption(
+                        "Computed via **permutation importance** on training data "
+                        "(since this model family does not expose native importances)."
+                    )
             else:
-                tgt_fig = make_target_distribution_figure(artifact.y_train, state)
-                st.pyplot(tgt_fig, width="stretch")
+                _show_pyplot(make_target_distribution_figure(artifact.y_train, state))
 
         if state.recommendations:
             st.subheader("Recommended Next Steps")
@@ -157,8 +542,16 @@ def _render_results(artifact: RunArtifact) -> None:
             )
             st.dataframe(cv_df, width="stretch", hide_index=True)
 
-    # Tab 2: Leakage Audit
+    # Tab 2: Diagnostics & Error Analysis
     with tabs[1]:
+        active_threshold = _render_diagnostics_tab(artifact)
+
+    # Tab 3: Predict on New Data
+    with tabs[2]:
+        _render_predict_tab(artifact, active_threshold=active_threshold)
+
+    # Tab 4: Leakage Audit
+    with tabs[3]:
         st.subheader("Leakage & Overfitting Audit")
         st.caption(
             "All checks run strictly on training data (cross-validation). "
@@ -175,13 +568,13 @@ def _render_results(artifact: RunArtifact) -> None:
                 st.markdown(f"- **How to override:** {f.override_hint}")
                 st.divider()
 
-    # Tab 3: Decision Log
-    with tabs[2]:
+    # Tab 5: Decision Log
+    with tabs[4]:
         st.subheader("Agent Decision Log")
         _render_decision_log(state)
 
-    # Tab 4: Dropped Columns & Model Card
-    with tabs[3]:
+    # Tab 6: Dropped Columns & Model Card
+    with tabs[5]:
         c_left, c_right = st.columns(2)
         with c_left:
             st.subheader("Dropped Columns")
@@ -199,8 +592,8 @@ def _render_results(artifact: RunArtifact) -> None:
             )
             st.dataframe(card_df, width="stretch", hide_index=True)
 
-    # Tab 5: Downloads
-    with tabs[4]:
+    # Tab 7: Downloads
+    with tabs[6]:
         st.subheader("Export Reproducible Artifacts")
         model_bytes = serialize_model_joblib(artifact.pipeline)
         report_md = export_markdown_report(state)
@@ -241,7 +634,7 @@ def main() -> None:
     st.title("AI Data Scientist")
     st.caption(
         "Upload a CSV or Excel dataset and describe the problem. Seven agents frame, analyze, clean, "
-        "select features, train models, audit for leakage, and report."
+        "select features, train models, audit for leakage, diagnose errors, and predict on new data."
     )
 
     llm_ok, llm_label = _llm_status_label()
@@ -293,6 +686,8 @@ def main() -> None:
     if st.session_state.get("last_file_sig") != file_sig:
         st.session_state["last_file_sig"] = file_sig
         st.session_state.pop("run_artifact", None)
+        st.session_state.pop("_oof_key", None)
+        st.session_state.pop("_oof_result", None)
         st.session_state["override_keep"] = []
         st.session_state["override_drop"] = []
 
@@ -394,6 +789,8 @@ def main() -> None:
                 on_update=_on_update,
             )
             st.session_state["run_artifact"] = artifact
+            st.session_state.pop("_oof_key", None)
+            st.session_state.pop("_oof_result", None)
             status_box.update(label="Run complete!", state="complete", expanded=False)
         except DataValidationError as exc:
             status_box.update(label="Validation issue", state="error", expanded=True)

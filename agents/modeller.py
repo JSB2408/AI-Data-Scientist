@@ -88,7 +88,17 @@ class ModellerAgent(Agent):
         state.best_model_params = best_params
         state.baseline_score = round(float(baseline_cv), 5)
         state.feature_importances = extract_feature_importances(
-            fitted_pipe, list(X_train_features.columns)
+            fitted_pipe,
+            list(X_train_features.columns),
+            X_train=X_train_features,
+            y_train=y_train,
+            task=state.task,
+            random_state=state.random_state,
+        )
+        state.feature_importance_method = (
+            state.feature_importances[0].get("method", "model_native")
+            if state.feature_importances
+            else ""
         )
 
         best_cv = max(

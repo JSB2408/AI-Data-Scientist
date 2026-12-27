@@ -162,6 +162,8 @@ class RunState(BaseModel):
     numeric_text_columns: list[str] = Field(default_factory=list)
     date_columns: list[str] = Field(default_factory=list)
     feature_importances: list[dict[str, Any]] = Field(default_factory=list)
+    feature_importance_method: str = ""
+    input_schema: dict[str, Any] = Field(default_factory=dict)
 
     def log(self, agent: str, decision: str, reason: str) -> None:
         self.decision_log.append(

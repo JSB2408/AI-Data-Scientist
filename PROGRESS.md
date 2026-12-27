@@ -35,3 +35,10 @@
 - Wrote `README.md` and `tests/test_phase6_e2e.py` (including Streamlit `AppTest` smoke test).
 - Fixed pandas `day_of_week` deprecation warning in `core/pipeline.py` and `core/export.py`.
 - Full test suite passed: **22 passed** (0 failures). Stopping for user review before Phase 7 (deployment).
+
+## Post-Selection Quick Wins
+- Added permutation importance fallback in `core/pipeline.py` for models lacking `feature_importances_` / `coef_` (e.g. `HistGradientBoostingClassifier` / `HistGradientBoostingRegressor`), labeled clearly in `core/report.py` and `app.py`.
+- Added `core/diagnostics.py`: binary training-OOF threshold & business cost optimization (F1, min cost, precision, recall), confusion matrix (binary & multiclass), ROC & PR curves, threshold tradeoff plots, regression RMSE/R²/MAPE/Median AE/Mean Bias + Actual-vs-Predicted & residual plots, worst-slice subgroup error analysis, diagnostic insights, and predicted-output visualizations.
+- Added `core/predict.py`: training `input_schema` builder, scoring DataFrame validator (hard error on missing required columns; warnings for extra cols, high missingness, unseen categories, out-of-range numerics), and batch/single-row prediction with threshold support and confidence scores.
+- Expanded `app.py` with **Diagnostics & Error Analysis** and **Predict on New Data** tabs (Batch Upload + Single-Row Form + downloadable CSV).
+- Added `tests/test_quick_wins.py`. Full test suite passed: **28 passed, 0 failed**.
