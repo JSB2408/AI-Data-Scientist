@@ -42,26 +42,25 @@ class AuditorAgent(Agent):
             random_state=state.random_state,
         )
 
-        # Ensure previously blocked leakage columns remain explicitly listed in findings
-        existing_cols = {(f.column, f.check) for f in findings}
-        for col in state.blocked:
-            if col in X_train_full.columns and col not in keep_overrides:
-                if not any(f.column == col and f.blocked for f in findings):
-                    findings.append(
-                        AuditFinding(
-                            column=col,
-                            check="Blocked leakage column",
-                            severity="high",
-                            evidence=f"Column '{col}' was blocked in an earlier audit pass and excluded from modeling.",
-                            action="drop",
-                            action_label="Blocked (leakage)",
-                            override_hint=(
-                                f"Add '{col}' to 'Keep flagged columns' in Overrides and rerun if this feature is truly available before prediction time."
-                            ),
-                            blocked=True,
-                        )
+        # Ensure ALL dropped columns (IDs, constants, >90% missing, user-dropped, and blocked leaks)
+        # are explicitly surfaced in the Leakage Audit tab so it never misleadingly reads "(0)".
+        for col, drop_reason in state.dropped.items():
+            if not any(f.column == col for f in findings):
+                is_leak = col in state.blocked
+                findings.append(
+                    AuditFinding(
+                        column=col,
+                        check="Blocked leakage column" if is_leak else "Dropped column",
+                        severity="high" if is_leak else "info",
+                        evidence=drop_reason,
+                        action="drop",
+                        action_label="Blocked (leakage)" if is_leak else "Dropped",
+                        override_hint=(
+                            f"Add '{col}' to 'Keep flagged columns' in Overrides and rerun if you want to include it."
+                        ),
+                        blocked=True,
                     )
-                    existing_cols.add((col, "Blocked leakage column"))
+                )
 
         # Retry only for columns that are STILL active features in the current model
         newly_blocked_active = [c for c in newly_blocked_all if c in active_set]

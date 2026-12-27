@@ -69,6 +69,12 @@ class ModellerAgent(Agent):
 
         active_dates = [c for c in state.date_columns if c in X_train_features.columns]
         active_num_text = [c for c in state.numeric_text_columns if c in X_train_features.columns]
+        active_multilabel = [c for c in state.multilabel_columns if c in X_train_features.columns]
+        active_geo = (
+            list(state.geo_columns)
+            if len(state.geo_columns) == 2 and all(c in X_train_features.columns for c in state.geo_columns)
+            else []
+        )
 
         fitted_pipe, best_key, best_params, cv_results, baseline_cv = train_and_select_models(
             X_train=X_train_features,
@@ -79,8 +85,10 @@ class ModellerAgent(Agent):
             model_keys=chosen_models,
             numeric_text_cols=active_num_text,
             date_cols=active_dates,
+            multilabel_cols=active_multilabel,
+            geo_cols=active_geo,
             random_state=state.random_state,
-            n_iter_search=6,
+            n_iter_search=4,
         )
 
         state.cv_results = cv_results

@@ -35,6 +35,12 @@ def generate_training_script(
     features_df = X_train_sample[state.features]
     active_dates = [c for c in state.date_columns if c in state.features]
     active_num_text = [c for c in state.numeric_text_columns if c in state.features]
+    active_multilabel = [c for c in state.multilabel_columns if c in state.features]
+    active_geo = (
+        list(state.geo_columns)
+        if len(state.geo_columns) == 2 and all(c in state.features for c in state.geo_columns)
+        else []
+    )
     plan = state.cleaning_plan
 
     numeric_cols, num_text_cols, date_cols, cat_cols = classify_feature_columns(
@@ -42,8 +48,10 @@ def generate_training_script(
         numeric_text_cols=active_num_text if plan.repair_numeric_text else [],
         date_cols=active_dates if plan.extract_date_parts else [],
     )
+    ml_set = set(active_multilabel)
+    cat_cols = [c for c in cat_cols if c not in ml_set]
     if not plan.repair_numeric_text and active_num_text:
-        cat_cols.extend([c for c in active_num_text if c not in cat_cols])
+        cat_cols.extend([c for c in active_num_text if c not in cat_cols and c not in ml_set])
     if not plan.extract_date_parts:
         date_cols = []
 
@@ -92,6 +100,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import f1_score, mean_absolute_error, roc_auc_score
 from sklearn.model_selection import train_test_split
+from sklearn.neighbors import BallTree
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -110,6 +119,8 @@ NUMERIC_COLS = {numeric_cols!r}
 NUMERIC_TEXT_COLS = {num_text_cols!r}
 DATE_COLS = {date_cols!r}
 CAT_COLS = {cat_cols!r}
+MULTILABEL_COLS = {active_multilabel!r}
+GEO_COLS = {active_geo!r}
 CLEANING_PLAN = {plan_repr}
 BEST_PARAMS = {best_params_repr}
 
@@ -206,6 +217,82 @@ class DatePartExtractor(BaseEstimator, TransformerMixin):
         return np.column_stack(parts)
 
 
+class MultiLabelTagEncoder(BaseEstimator, TransformerMixin):
+    def __init__(self, max_tags=15):
+        self.max_tags = max_tags
+
+    def _split_tags(self, val):
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return []
+        text = str(val).strip()
+        if not text or text.lower() in {{"nan", "none", "missing"}}:
+            return []
+        return [t.strip().lower() for t in text.split(",") if t.strip()]
+
+    def fit(self, X, y=None):
+        from collections import Counter
+        df = pd.DataFrame(X)
+        self.top_tags_ = []
+        for col in df.columns:
+            counts = Counter()
+            for v in df[col]:
+                for tag in set(self._split_tags(v)):
+                    counts[tag] += 1
+            self.top_tags_.append([t for t, _ in counts.most_common(self.max_tags)])
+        return self
+
+    def transform(self, X):
+        df = pd.DataFrame(X)
+        cols_out = []
+        for idx, col in enumerate(df.columns):
+            tags_per_row = [set(self._split_tags(v)) for v in df[col]]
+            cols_out.append(np.array([len(ts) for ts in tags_per_row], dtype=float))
+            for tag in self.top_tags_[idx]:
+                cols_out.append(np.array([1.0 if tag in ts else 0.0 for ts in tags_per_row], dtype=float))
+        if not cols_out:
+            return np.empty((len(df), 0), dtype=float)
+        return np.column_stack(cols_out)
+
+
+class GeoDensityTransformer(BaseEstimator, TransformerMixin):
+    def fit(self, X, y=None):
+        arr = np.asarray(X, dtype=float)
+        if arr.ndim == 1 or arr.shape[1] < 2:
+            self.valid_ = False
+            return self
+        lat = np.clip(arr[:, 0], -90.0, 90.0)
+        lon = np.clip(arr[:, 1], -180.0, 180.0)
+        mask = np.isfinite(lat) & np.isfinite(lon)
+        if mask.sum() < 10:
+            self.valid_ = False
+            return self
+        self.tree_ = BallTree(np.radians(np.column_stack([lat[mask], lon[mask]])), metric="haversine")
+        self.median_lat_ = float(np.median(lat[mask]))
+        self.median_lon_ = float(np.median(lon[mask]))
+        self.valid_ = True
+        self.is_fit_n_ = int(mask.sum())
+        return self
+
+    def transform(self, X):
+        arr = np.asarray(X, dtype=float)
+        n = len(arr)
+        if not getattr(self, "valid_", False) or arr.ndim == 1 or arr.shape[1] < 2:
+            return np.zeros((n, 3), dtype=float)
+        lat = np.where(np.isfinite(arr[:, 0]), np.clip(arr[:, 0], -90.0, 90.0), self.median_lat_)
+        lon = np.where(np.isfinite(arr[:, 1]), np.clip(arr[:, 1], -180.0, 180.0), self.median_lon_)
+        coords_rad = np.radians(np.column_stack([lat, lon]))
+        earth_km = 6371.0088
+        c1 = self.tree_.query_radius(coords_rad, r=1.0 / earth_km, count_only=True)
+        c5 = self.tree_.query_radius(coords_rad, r=5.0 / earth_km, count_only=True)
+        k = min(6, self.is_fit_n_)
+        dists, _ = self.tree_.query(coords_rad, k=k)
+        is_self = dists[:, 0] < 1e-9
+        c1 = np.maximum(c1 - is_self.astype(int), 0)
+        c5 = np.maximum(c5 - is_self.astype(int), 0)
+        kth = np.clip(dists[:, -1] * earth_km, 0.0, 50.0)
+        return np.column_stack([np.log1p(c1), np.log1p(c5), kth])
+
+
 def load_dataset(path: str) -> pd.DataFrame:
     p = Path(path)
     if p.suffix.lower() in (".xlsx", ".xls"):
@@ -232,18 +319,18 @@ def build_estimator(model_key: str):
         if model_key == "logistic_regression":
             return LogisticRegression(max_iter=1000, random_state=RANDOM_STATE)
         if model_key == "random_forest":
-            return RandomForestClassifier(n_estimators=150, random_state=RANDOM_STATE, n_jobs=-1)
+            return RandomForestClassifier(n_estimators=100, random_state=RANDOM_STATE, n_jobs=-1)
         if model_key == "gradient_boosting":
-            return HistGradientBoostingClassifier(random_state=RANDOM_STATE)
+            return HistGradientBoostingClassifier(max_iter=100, early_stopping=True, random_state=RANDOM_STATE)
     else:
         if model_key == "baseline":
             return DummyRegressor(strategy="median")
         if model_key == "ridge":
             return Ridge(alpha=1.0)
         if model_key == "random_forest":
-            return RandomForestRegressor(n_estimators=150, random_state=RANDOM_STATE, n_jobs=-1)
+            return RandomForestRegressor(n_estimators=100, random_state=RANDOM_STATE, n_jobs=-1)
         if model_key == "gradient_boosting":
-            return HistGradientBoostingRegressor(random_state=RANDOM_STATE)
+            return HistGradientBoostingRegressor(max_iter=100, early_stopping=True, random_state=RANDOM_STATE)
     raise ValueError(f"Unknown model key: {{model_key}}")
 
 
@@ -271,7 +358,7 @@ def build_pipeline(model_key: str, params=None) -> Pipeline:
     cat_steps = [
         ("imputer", cat_imp),
         ("rare", RareCategoryGrouper(min_freq=CLEANING_PLAN["rare_category_min_freq"])),
-        ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False, max_categories=50)),
+        ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False, max_categories=30)),
     ]
     date_steps = [
         ("extract", DatePartExtractor()),
@@ -286,6 +373,10 @@ def build_pipeline(model_key: str, params=None) -> Pipeline:
         transformers.append(("num_text", Pipeline(nt_steps), NUMERIC_TEXT_COLS))
     if CAT_COLS:
         transformers.append(("cat", Pipeline(cat_steps), CAT_COLS))
+    if MULTILABEL_COLS:
+        transformers.append(("multilabel", Pipeline([("tags", MultiLabelTagEncoder(max_tags=15)), ("scaler", StandardScaler())]), MULTILABEL_COLS))
+    if GEO_COLS and len(GEO_COLS) == 2:
+        transformers.append(("geo_density", Pipeline([("geo", GeoDensityTransformer()), ("scaler", StandardScaler())]), GEO_COLS))
     if DATE_COLS:
         transformers.append(("date", Pipeline(date_steps), DATE_COLS))
 

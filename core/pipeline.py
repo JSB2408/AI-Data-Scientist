@@ -20,6 +20,7 @@ from sklearn.ensemble import (
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.neighbors import BallTree
 from sklearn.metrics import f1_score, mean_absolute_error, roc_auc_score
 from sklearn.model_selection import (
     KFold,
@@ -134,6 +135,96 @@ class DatePartExtractor(BaseEstimator, TransformerMixin):
         return np.column_stack(parts)
 
 
+class MultiLabelTagEncoder(BaseEstimator, TransformerMixin):
+    """Parse comma-separated tag columns (e.g. 'Cuisines') into tag_count + top binary indicators."""
+
+    def __init__(self, max_tags: int = 15) -> None:
+        self.max_tags = max_tags
+
+    def _split_tags(self, val: Any) -> list[str]:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return []
+        text = str(val).strip()
+        if not text or text.lower() in {"nan", "none", "missing"}:
+            return []
+        return [t.strip().lower() for t in text.split(",") if t.strip()]
+
+    def fit(self, X: Any, y: Any = None) -> MultiLabelTagEncoder:
+        from collections import Counter
+
+        df = pd.DataFrame(X)
+        self.top_tags_: list[list[str]] = []
+        self.feature_names_: list[str] = []
+        for col in df.columns:
+            counts: Counter[str] = Counter()
+            for v in df[col]:
+                for tag in set(self._split_tags(v)):
+                    counts[tag] += 1
+            chosen = [t for t, _ in counts.most_common(self.max_tags)]
+            self.top_tags_.append(chosen)
+            self.feature_names_.append(f"{col}__count")
+            for t in chosen:
+                self.feature_names_.append(f"{col}__{t}")
+        return self
+
+    def transform(self, X: Any) -> np.ndarray:
+        df = pd.DataFrame(X)
+        cols_out: list[np.ndarray] = []
+        for idx, col in enumerate(df.columns):
+            tags_per_row = [set(self._split_tags(v)) for v in df[col]]
+            cols_out.append(np.array([len(ts) for ts in tags_per_row], dtype=float))
+            for tag in self.top_tags_[idx]:
+                cols_out.append(np.array([1.0 if tag in ts else 0.0 for ts in tags_per_row], dtype=float))
+        if not cols_out:
+            return np.empty((len(df), 0), dtype=float)
+        return np.column_stack(cols_out)
+
+
+class GeoDensityTransformer(BaseEstimator, TransformerMixin):
+    """Compute nearby venue density (1km, 5km, 5th-nearest dist) using training coordinates ONLY."""
+
+    def fit(self, X: Any, y: Any = None) -> GeoDensityTransformer:
+        arr = np.asarray(X, dtype=float)
+        if arr.ndim == 1 or arr.shape[1] < 2:
+            self.valid_ = False
+            return self
+        lat = np.clip(arr[:, 0], -90.0, 90.0)
+        lon = np.clip(arr[:, 1], -180.0, 180.0)
+        mask = np.isfinite(lat) & np.isfinite(lon)
+        if mask.sum() < 10:
+            self.valid_ = False
+            return self
+        self.train_coords_rad_ = np.radians(np.column_stack([lat[mask], lon[mask]]))
+        self.tree_ = BallTree(self.train_coords_rad_, metric="haversine")
+        self.median_lat_ = float(np.median(lat[mask]))
+        self.median_lon_ = float(np.median(lon[mask]))
+        self.valid_ = True
+        self.is_fit_n_ = int(mask.sum())
+        return self
+
+    def transform(self, X: Any) -> np.ndarray:
+        arr = np.asarray(X, dtype=float)
+        n = len(arr)
+        if not getattr(self, "valid_", False) or arr.ndim == 1 or arr.shape[1] < 2:
+            return np.zeros((n, 3), dtype=float)
+        lat = np.where(np.isfinite(arr[:, 0]), np.clip(arr[:, 0], -90.0, 90.0), self.median_lat_)
+        lon = np.where(np.isfinite(arr[:, 1]), np.clip(arr[:, 1], -180.0, 180.0), self.median_lon_)
+        coords_rad = np.radians(np.column_stack([lat, lon]))
+        earth_km = 6371.0088
+        c1 = self.tree_.query_radius(coords_rad, r=1.0 / earth_km, count_only=True)
+        c5 = self.tree_.query_radius(coords_rad, r=5.0 / earth_km, count_only=True)
+        # Subtract self when scoring training rows (exact match dist ~ 0)
+        k = min(6, self.is_fit_n_)
+        dists, _ = self.tree_.query(coords_rad, k=k)
+        is_self = dists[:, 0] < 1e-9
+        c1 = np.maximum(c1 - is_self.astype(int), 0)
+        c5 = np.maximum(c5 - is_self.astype(int), 0)
+        # Distance to 5th nearest other venue (in km, capped at 50km)
+        kth = dists[:, -1] * earth_km
+        kth = np.clip(kth, 0.0, 50.0)
+        return np.column_stack([np.log1p(c1), np.log1p(c5), kth])
+
+
 def get_metric_config(task: TaskType) -> tuple[str, str, bool]:
     """Return (sklearn_scoring, display_name, higher_is_better)."""
     if task == "binary":
@@ -168,10 +259,12 @@ def _build_estimator(model_key: str, task: TaskType, random_state: int = 42) -> 
             return LogisticRegression(max_iter=1000, random_state=random_state)
         if model_key == "random_forest":
             return RandomForestClassifier(
-                n_estimators=150, random_state=random_state, n_jobs=-1
+                n_estimators=100, random_state=random_state, n_jobs=-1
             )
         if model_key == "gradient_boosting":
-            return HistGradientBoostingClassifier(random_state=random_state)
+            return HistGradientBoostingClassifier(
+                max_iter=100, early_stopping=True, random_state=random_state
+            )
     else:
         if model_key == "baseline":
             return DummyRegressor(strategy="median")
@@ -179,10 +272,12 @@ def _build_estimator(model_key: str, task: TaskType, random_state: int = 42) -> 
             return Ridge(alpha=1.0)
         if model_key == "random_forest":
             return RandomForestRegressor(
-                n_estimators=150, random_state=random_state, n_jobs=-1
+                n_estimators=100, random_state=random_state, n_jobs=-1
             )
         if model_key == "gradient_boosting":
-            return HistGradientBoostingRegressor(random_state=random_state)
+            return HistGradientBoostingRegressor(
+                max_iter=100, early_stopping=True, random_state=random_state
+            )
     raise ValueError(f"Unknown model key '{model_key}' for task '{task}'.")
 
 
@@ -238,17 +333,23 @@ def build_preprocessor(
     cleaning_plan: CleaningPlan,
     numeric_text_cols: list[str] | None = None,
     date_cols: list[str] | None = None,
+    multilabel_cols: list[str] | None = None,
+    geo_cols: list[str] | None = None,
 ) -> ColumnTransformer:
     """Create an unfitted ColumnTransformer implementing the CleaningPlan."""
+    ml_set = set(c for c in (multilabel_cols or []) if c in X_columns.columns)
     numeric, num_text, dates, categorical = classify_feature_columns(
         X_columns,
         numeric_text_cols=numeric_text_cols if cleaning_plan.repair_numeric_text else [],
         date_cols=date_cols if cleaning_plan.extract_date_parts else [],
     )
+    # Remove multi-label columns from flat categorical encoding so they get parsed into tags + count
+    categorical = [c for c in categorical if c not in ml_set]
+    ml_list = [c for c in (multilabel_cols or []) if c in X_columns.columns]
+
     if not cleaning_plan.repair_numeric_text and numeric_text_cols:
-        categorical.extend([c for c in numeric_text_cols if c in X_columns.columns and c not in categorical])
+        categorical.extend([c for c in numeric_text_cols if c in X_columns.columns and c not in categorical and c not in ml_set])
     if not cleaning_plan.extract_date_parts and date_cols:
-        # Leave date columns out if extractor is disabled
         dates = []
 
     if cleaning_plan.numeric_impute == "zero":
@@ -279,7 +380,7 @@ def build_preprocessor(
         ("rare", RareCategoryGrouper(min_freq=cleaning_plan.rare_category_min_freq)),
         (
             "onehot",
-            OneHotEncoder(handle_unknown="ignore", sparse_output=False, max_categories=50),
+            OneHotEncoder(handle_unknown="ignore", sparse_output=False, max_categories=30),
         ),
     ]
 
@@ -296,6 +397,10 @@ def build_preprocessor(
         transformers.append(("num_text", Pipeline(num_text_steps), num_text))
     if categorical:
         transformers.append(("cat", Pipeline(cat_steps), categorical))
+    if ml_list:
+        transformers.append(("multilabel", Pipeline([("tags", MultiLabelTagEncoder(max_tags=15)), ("scaler", StandardScaler())]), ml_list))
+    if geo_cols and len(geo_cols) == 2 and all(c in X_columns.columns for c in geo_cols):
+        transformers.append(("geo_density", Pipeline([("geo", GeoDensityTransformer()), ("scaler", StandardScaler())]), list(geo_cols)))
     if dates:
         transformers.append(("date", Pipeline(date_steps), dates))
 
@@ -312,6 +417,8 @@ def build_pipeline(
     task: TaskType,
     numeric_text_cols: list[str] | None = None,
     date_cols: list[str] | None = None,
+    multilabel_cols: list[str] | None = None,
+    geo_cols: list[str] | None = None,
     random_state: int = 42,
     model_params: dict[str, Any] | None = None,
 ) -> Pipeline:
@@ -321,6 +428,8 @@ def build_pipeline(
         cleaning_plan=cleaning_plan,
         numeric_text_cols=numeric_text_cols,
         date_cols=date_cols,
+        multilabel_cols=multilabel_cols,
+        geo_cols=geo_cols,
     )
     estimator = _build_estimator(model_key, task, random_state=random_state)
     pipe = Pipeline([("preprocess", preprocessor), ("model", estimator)])
@@ -365,8 +474,10 @@ def train_and_select_models(
     model_keys: list[str] | None = None,
     numeric_text_cols: list[str] | None = None,
     date_cols: list[str] | None = None,
+    multilabel_cols: list[str] | None = None,
+    geo_cols: list[str] | None = None,
     random_state: int = 42,
-    n_iter_search: int = 6,
+    n_iter_search: int = 4,
 ) -> tuple[Pipeline, str, dict[str, Any], list[CVResult], float]:
     """Cross-validate candidate models on training data ONLY and tune the winner.
 
@@ -398,6 +509,8 @@ def train_and_select_models(
             task=task,
             numeric_text_cols=numeric_text_cols,
             date_cols=date_cols,
+            multilabel_cols=multilabel_cols,
+            geo_cols=geo_cols,
             random_state=random_state,
         )
         scores = cross_validate(
@@ -455,6 +568,8 @@ def train_and_select_models(
             task=task,
             numeric_text_cols=numeric_text_cols,
             date_cols=date_cols,
+            multilabel_cols=multilabel_cols,
+            geo_cols=geo_cols,
             random_state=random_state,
         )
         t0 = time.perf_counter()
@@ -502,6 +617,8 @@ def train_and_select_models(
                 task=task,
                 numeric_text_cols=numeric_text_cols,
                 date_cols=date_cols,
+                multilabel_cols=multilabel_cols,
+                geo_cols=geo_cols,
                 random_state=random_state,
             )
             fitted_best.fit(X_train, y_train)
@@ -513,6 +630,8 @@ def train_and_select_models(
             task=task,
             numeric_text_cols=numeric_text_cols,
             date_cols=date_cols,
+            multilabel_cols=multilabel_cols,
+            geo_cols=geo_cols,
             random_state=random_state,
         )
         fitted_best.fit(X_train, y_train)
@@ -551,6 +670,8 @@ def evaluate_once_on_test(
     cleaning_plan: CleaningPlan,
     numeric_text_cols: list[str] | None = None,
     date_cols: list[str] | None = None,
+    multilabel_cols: list[str] | None = None,
+    geo_cols: list[str] | None = None,
     random_state: int = 42,
 ) -> tuple[float, float]:
     """Final holdout evaluation — call ONCE at the end of a run."""
@@ -563,6 +684,8 @@ def evaluate_once_on_test(
         task=task,
         numeric_text_cols=numeric_text_cols,
         date_cols=date_cols,
+        multilabel_cols=multilabel_cols,
+        geo_cols=geo_cols,
         random_state=random_state,
     )
     baseline_pipe.fit(X_train, y_train)
@@ -613,6 +736,14 @@ def extract_feature_importances(
                 for c in cols:
                     for suffix in ("year", "month", "day", "dayofweek", "is_weekend", "ordinal_day"):
                         names.append(f"{c}__{suffix}")
+            elif name == "multilabel":
+                enc = transformer.named_steps.get("tags")
+                if enc is not None and hasattr(enc, "feature_names_"):
+                    names.extend(list(enc.feature_names_))
+                else:
+                    names.extend(list(cols))
+            elif name == "geo_density":
+                names.extend(["geo_nearby_1km_log", "geo_nearby_5km_log", "geo_dist_5th_km"])
             else:
                 names.extend(list(cols))
 

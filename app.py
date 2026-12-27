@@ -4,17 +4,30 @@ from __future__ import annotations
 
 import hashlib
 
-import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
 from agents.llm import LLMClient
+from core.charts import (
+    confusion_matrix_chart,
+    cv_leaderboard_chart,
+    driver_direction_chart,
+    error_slices_chart,
+    feature_importance_chart,
+    prediction_output_chart,
+    regression_diagnostics_charts,
+    roc_pr_charts,
+    threshold_tradeoff_chart,
+)
 from core.data import (
     DEFAULT_MAX_ROWS,
     MAX_UPLOAD_BYTES,
     DataValidationError,
+    derive_binary_target,
     detect_date_columns,
+    detect_post_outcome_columns,
     load_table,
 )
 from core.diagnostics import (
@@ -26,12 +39,6 @@ from core.diagnostics import (
     compute_threshold_metrics,
     find_optimal_thresholds,
     get_binary_classes_and_proba,
-    make_confusion_matrix_figure,
-    make_error_slices_figure,
-    make_prediction_output_figure,
-    make_regression_diagnostics_figure,
-    make_roc_pr_curves_figure,
-    make_threshold_tradeoff_figure,
 )
 from core.export import (
     export_markdown_report,
@@ -39,11 +46,6 @@ from core.export import (
     serialize_model_joblib,
 )
 from core.predict import predict_dataframe
-from core.report import (
-    make_cv_comparison_figure,
-    make_feature_importance_figure,
-    make_target_distribution_figure,
-)
 from core.schemas import RunState, UserOverrides
 from orchestrator import Orchestrator, RunArtifact
 
@@ -68,10 +70,9 @@ def _llm_status_label() -> tuple[bool, str]:
     return False, "Rule-based fallback mode (no API key needed)"
 
 
-def _show_pyplot(fig: plt.Figure | None) -> None:
-    if fig is not None:
-        st.pyplot(fig, width="stretch")
-        plt.close(fig)
+def _show_chart(chart) -> None:
+    if chart is not None:
+        st.altair_chart(chart, width="stretch")
 
 
 def _render_decision_log(state: RunState) -> None:
@@ -117,11 +118,55 @@ def _top_raw_feature(state: RunState) -> str | None:
     return state.features[0] if state.features else None
 
 
-def _render_diagnostics_tab(artifact: RunArtifact) -> float:
-    """Render post-selection diagnostics, threshold tuning, and worst-slice error analysis.
+def _render_insight_cards(state: RunState) -> None:
+    cards = list(state.insight_cards)
+    if state.feature_importances:
+        top = state.feature_importances[0]
+        share = float(top["importance"]) * 100.0
+        cards.insert(
+            0,
+            {
+                "title": f"Top Driver: {top['feature']} ({share:.1f}%)",
+                "severity": "warn" if share >= 45.0 else "ok",
+                "body": (
+                    f"'{top['feature']}' drives **{share:.1f}%** of model importance"
+                    + (
+                        " — double-check that it isn't a proxy or formula for the target!"
+                        if share >= 45.0
+                        else " across training data."
+                    )
+                ),
+            },
+        )
+    if state.dropped:
+        dropped_preview = ", ".join(f"`{k}`" for k in list(state.dropped.keys())[:5])
+        more = f" (+{len(state.dropped) - 5} more)" if len(state.dropped) > 5 else ""
+        cards.append(
+            {
+                "title": f"Columns Automatically Removed ({len(state.dropped)})",
+                "severity": "info",
+                "body": f"Dropped: {dropped_preview}{more}. See **Leakage Audit** or **Dropped & Model Card** for exact reasons.",
+            }
+        )
 
-    Returns the active binary decision threshold (0.5 for non-binary tasks).
-    """
+    if not cards:
+        return
+
+    icon_map = {"high": "🚨", "warn": "⚠️", "ok": "✅", "info": "📊"}
+    cols_per_row = 3
+    for i in range(0, len(cards), cols_per_row):
+        row_cards = cards[i : i + cols_per_row]
+        grid = st.columns(len(row_cards))
+        for col_ui, card in zip(grid, row_cards):
+            with col_ui:
+                with st.container(border=True):
+                    icon = icon_map.get(card.get("severity", "info"), "📊")
+                    st.markdown(f"**{icon} {card['title']}**")
+                    st.caption(card["body"])
+
+
+def _render_diagnostics_tab(artifact: RunArtifact) -> float:
+    """Render post-selection diagnostics, threshold tuning, and worst-slice error analysis."""
     state = artifact.state
     X_test_f = artifact.X_test[state.features]
     y_test = artifact.y_test
@@ -191,33 +236,33 @@ def _render_diagnostics_tab(artifact: RunArtifact) -> float:
         m5.metric("PR AUC", f"{metrics['pr_auc']:.3f}" if metrics["pr_auc"] is not None else "—")
         m6.metric("Total Cost", f"{metrics['total_cost']:g}")
 
-        cm_arr = [[metrics["tn"], metrics["fp"]], [metrics["fn"], metrics["tp"]]]
-        import numpy as np
-
-        left, right = st.columns([1, 1.6])
-        with left:
-            _show_pyplot(
-                make_confusion_matrix_figure(
-                    np.asarray(cm_arr),
-                    labels=[neg_label, pos_label],
-                    title=f"Confusion Matrix (thr = {active_threshold:.2f})",
+        cm_arr = np.asarray([[metrics["tn"], metrics["fp"]], [metrics["fn"], metrics["tp"]]])
+        c_cm, c_roc, c_pr = st.columns(3)
+        with c_cm:
+            _show_chart(
+                confusion_matrix_chart(
+                    cm_arr, labels=[neg_label, pos_label], title=f"Confusion Matrix (thr = {active_threshold:.2f})"
                 )
             )
-        with right:
-            _show_pyplot(
-                make_roc_pr_curves_figure(y_test, test_proba, pos_label, threshold=active_threshold)
-            )
+        roc_c, pr_c = roc_pr_charts(y_test, test_proba, pos_label, threshold=active_threshold)
+        with c_roc:
+            _show_chart(roc_c)
+        with c_pr:
+            _show_chart(pr_c)
 
         if oof is not None:
             _, oof_pos_label, oof_proba, oof_y = oof
-            _show_pyplot(
-                make_threshold_tradeoff_figure(
-                    oof_y, oof_proba, oof_pos_label,
-                    selected_threshold=active_threshold,
-                    fp_cost=fp_cost,
-                    fn_cost=fn_cost,
-                )
+            prf_c, cost_c = threshold_tradeoff_chart(
+                oof_y, oof_proba, oof_pos_label,
+                selected_threshold=active_threshold,
+                fp_cost=fp_cost,
+                fn_cost=fn_cost,
             )
+            t1, t2 = st.columns(2)
+            with t1:
+                _show_chart(prf_c)
+            with t2:
+                _show_chart(cost_c)
 
         slices_df, overall_err = compute_error_slices(
             X_test_f, y_test, test_preds, task="binary",
@@ -238,8 +283,8 @@ def _render_diagnostics_tab(artifact: RunArtifact) -> float:
 
         left, right = st.columns(2)
         with left:
-            _show_pyplot(
-                make_confusion_matrix_figure(
+            _show_chart(
+                confusion_matrix_chart(
                     metrics["confusion_matrix"],
                     labels=metrics["labels"],
                     title="Multiclass Confusion Matrix (Holdout Test)",
@@ -266,7 +311,14 @@ def _render_diagnostics_tab(artifact: RunArtifact) -> float:
         m5.metric("Median AE", f"{metrics['median_ae']:.3f}")
         m6.metric("Mean Bias", f"{metrics['mean_bias']:+.3f}")
 
-        _show_pyplot(make_regression_diagnostics_figure(metrics))
+        avp_c, hist_c, rvp_c = regression_diagnostics_charts(metrics)
+        r1, r2, r3 = st.columns(3)
+        with r1:
+            _show_chart(avp_c)
+        with r2:
+            _show_chart(hist_c)
+        with r3:
+            _show_chart(rvp_c)
 
         slices_df, overall_err = compute_error_slices(
             X_test_f, y_test, test_preds, task="regression", features=state.features
@@ -275,15 +327,18 @@ def _render_diagnostics_tab(artifact: RunArtifact) -> float:
 
     if diag_insights:
         st.markdown("#### Diagnostic Insights")
-        for line in diag_insights:
-            st.markdown(f"- {line}")
+        cols = st.columns(min(len(diag_insights), 3))
+        for idx, line in enumerate(diag_insights):
+            with cols[idx % len(cols)]:
+                with st.container(border=True):
+                    st.markdown(line)
 
     st.markdown("#### Worst-Slice Error Analysis")
     if slices_df.empty:
         st.caption("Not enough rows per subgroup on the holdout split to compute slice comparisons.")
     else:
         err_label = "MAE" if state.task == "regression" else "Error rate"
-        _show_pyplot(make_error_slices_figure(slices_df, overall_err, error_label=err_label))
+        _show_chart(error_slices_chart(slices_df, overall_err, error_label=err_label))
         with st.expander("Subgroup Error Table", expanded=False):
             st.dataframe(slices_df, width="stretch", hide_index=True)
 
@@ -337,7 +392,6 @@ def _render_predict_tab(artifact: RunArtifact, active_threshold: float) -> None:
                 for w in warnings:
                     st.warning(w)
 
-                # Output summary KPIs
                 if state.task in ("binary", "multiclass"):
                     k1, k2, k3 = st.columns(3)
                     k1.metric("Rows Scored", f"{summary['rows_scored']:,}")
@@ -357,11 +411,18 @@ def _render_predict_tab(artifact: RunArtifact, active_threshold: float) -> None:
                     k3.metric("Median Prediction", f"{summary['median']:.3f}")
                     k4.metric("Range", f"{summary['min']:.2f} → {summary['max']:.2f}")
 
-                _show_pyplot(
-                    make_prediction_output_figure(
-                        scored_df, state=state, top_feature=_top_raw_feature(state)
-                    )
+                dist_c, scat_c = prediction_output_chart(
+                    scored_df, state=state, top_feature=_top_raw_feature(state)
                 )
+                if scat_c is not None:
+                    p1, p2 = st.columns(2)
+                    with p1:
+                        _show_chart(dist_c)
+                    with p2:
+                        _show_chart(scat_c)
+                else:
+                    _show_chart(dist_c)
+
                 st.dataframe(scored_df.head(50), width="stretch", hide_index=True)
 
                 csv_bytes = scored_df.to_csv(index=False).encode("utf-8")
@@ -404,15 +465,8 @@ def _render_predict_tab(artifact: RunArtifact, active_threshold: float) -> None:
                             key=f"sr_{feat}",
                         )
                     else:
-                        cats = list(spec.get("categories", ["missing"]))
-                        if not cats:
-                            cats = ["missing"]
-                        inputs[feat] = st.selectbox(
-                            f"{feat}",
-                            options=cats,
-                            index=0,
-                            key=f"sr_{feat}",
-                        )
+                        cats = list(spec.get("categories", ["missing"])) or ["missing"]
+                        inputs[feat] = st.selectbox(f"{feat}", options=cats, index=0, key=f"sr_{feat}")
             submitted = st.form_submit_button("Predict Single Row", type="primary", width="stretch")
 
         if submitted:
@@ -483,42 +537,40 @@ def _render_results(artifact: RunArtifact) -> None:
             for w in state.warnings:
                 st.warning(w)
 
+    high_audit = sum(1 for f in state.audit_findings if f.severity == "high")
+    audit_label = f"Leakage Audit ({len(state.audit_findings)})" + (" 🚨" if high_audit else "")
     tabs = st.tabs(
         [
-            "Summary & Charts",
+            "Summary & Insights",
             "Diagnostics & Error Analysis",
             "Predict on New Data",
-            f"Leakage Audit ({len(state.audit_findings)})",
+            audit_label,
             "Decision Log",
             "Dropped & Model Card",
             "Downloads",
         ]
     )
 
-    # Tab 1: Summary & Charts
+    # Tab 1: Summary & Insights (Interactive Dark-Theme Charts + Insight Cards)
     with tabs[0]:
         st.subheader("Executive Summary")
         st.markdown(state.summary)
 
-        if state.insights:
-            st.subheader("Dataset Insights (Training Split)")
-            for ins in state.insights:
-                st.markdown(f"- {ins}")
+        st.subheader("Key Insight Cards")
+        _render_insight_cards(state)
 
         col_a, col_b = st.columns(2)
         with col_a:
-            _show_pyplot(make_cv_comparison_figure(state))
+            _show_chart(cv_leaderboard_chart(state))
         with col_b:
-            imp_fig = make_feature_importance_figure(state)
-            if imp_fig is not None:
-                _show_pyplot(imp_fig)
-                if state.feature_importance_method == "permutation_training":
-                    st.caption(
-                        "Computed via **permutation importance** on training data "
-                        "(since this model family does not expose native importances)."
-                    )
-            else:
-                _show_pyplot(make_target_distribution_figure(artifact.y_train, state))
+            _show_chart(feature_importance_chart(state))
+
+        # Direction-of-effect chart: shows HOW top driver moves the target
+        top_feat = _top_raw_feature(state)
+        if top_feat and state.task in ("binary", "regression"):
+            dir_chart = driver_direction_chart(artifact.X_train, artifact.y_train, state, top_feat)
+            if dir_chart is not None:
+                _show_chart(dir_chart)
 
         if state.recommendations:
             st.subheader("Recommended Next Steps")
@@ -534,6 +586,10 @@ def _render_results(artifact: RunArtifact) -> None:
                         f"CV {state.metric_name}": r.cv_score,
                         "CV Std": r.cv_std,
                         f"Train {state.metric_name}": r.train_score,
+                        "Train–CV Gap": round(
+                            (r.train_score - r.cv_score) if r.higher_is_better else (r.cv_score - r.train_score),
+                            4,
+                        ),
                         "Tuned": "Yes" if r.is_tuned else "No",
                         "Seconds": r.fit_seconds,
                     }
@@ -554,8 +610,9 @@ def _render_results(artifact: RunArtifact) -> None:
     with tabs[3]:
         st.subheader("Leakage & Overfitting Audit")
         st.caption(
-            "All checks run strictly on training data (cross-validation). "
-            "The holdout test set is never inspected."
+            "All checks run strictly on training data (cross-validation). Includes dropped IDs, "
+            "constants, post-outcome column warnings, mixed-currency warnings, 2-column composite "
+            "leaks, and overfitting gaps across every model."
         )
         if not state.audit_findings:
             st.success("No leakage or overfitting issues were flagged.")
@@ -563,10 +620,10 @@ def _render_results(artifact: RunArtifact) -> None:
             for f in state.audit_findings:
                 badge = {"high": "🚨 HIGH", "medium": "⚠️ MEDIUM", "info": "ℹ️ INFO"}[f.severity]
                 col_label = f"`{f.column}`" if f.column else "Dataset / Model"
-                st.markdown(f"**{badge} — {f.check}** ({col_label}) · Action: **{f.action_label}**")
-                st.markdown(f"- **Evidence:** {f.evidence}")
-                st.markdown(f"- **How to override:** {f.override_hint}")
-                st.divider()
+                with st.container(border=True):
+                    st.markdown(f"**{badge} — {f.check}** ({col_label}) · Action: **{f.action_label}**")
+                    st.markdown(f"- **Evidence:** {f.evidence}")
+                    st.markdown(f"- **How to override:** {f.override_hint}")
 
     # Tab 5: Decision Log
     with tabs[4]:
@@ -634,7 +691,7 @@ def main() -> None:
     st.title("AI Data Scientist")
     st.caption(
         "Upload a CSV or Excel dataset and describe the problem. Seven agents frame, analyze, clean, "
-        "select features, train models, audit for leakage, diagnose errors, and predict on new data."
+        "engineer features, audit for leakage, train models, diagnose errors, and predict on new data."
     )
 
     llm_ok, llm_label = _llm_status_label()
@@ -655,7 +712,7 @@ def main() -> None:
         random_state = st.number_input("Random seed", min_value=0, max_value=9999, value=42, step=1)
         st.divider()
         st.caption(
-            "Non-negotiable safeguards: test set split before fitting; no raw rows sent to LLM; "
+            "Safeguards: test set split before fitting; no raw rows sent to LLM; "
             "no LLM-generated code executed."
         )
 
@@ -697,26 +754,78 @@ def main() -> None:
             f"This file has {len(df):,} rows; {int(max_rows):,} rows will be deterministically sampled for training."
         )
 
-    with st.expander("Data Preview (first 20 rows)", expanded=True):
+    with st.expander("Data Preview (first 20 rows)", expanded=False):
         st.dataframe(df.head(20), width="stretch")
 
     st.subheader("Configure Run")
     problem = st.text_area(
         "Describe your problem",
-        placeholder="e.g., Predict customer churn before renewal so the retention team can reach out.",
+        placeholder="e.g., Predict whether a restaurant will get rated (Aggregate rating > 0) or score >= 3.5.",
         height=90,
     )
 
-    detected_dates = detect_date_columns(df)
+    # Optional: Derive a binary threshold target (e.g., Aggregate rating > 0, or >= 3.5 given > 0)
+    work_df = df
+    derived_target_name: str | None = None
+    with st.expander("Build Derived Binary Target (optional — e.g. 'rating > 0' or 'rating >= 3.5')", expanded=False):
+        use_derived = st.checkbox("Create a binary target from a numeric column", value=False)
+        if use_derived:
+            num_cols = list(df.select_dtypes(include=[np.number]).columns)
+            if not num_cols:
+                st.warning("No numeric columns available to derive a threshold target.")
+            else:
+                d1, d2, d3, d4 = st.columns([2, 1, 1, 2])
+                with d1:
+                    src_col = st.selectbox("Source numeric column", options=num_cols, key="drv_src")
+                with d2:
+                    drv_op = st.selectbox("Operator", options=[">", ">=", "<", "<="], key="drv_op")
+                with d3:
+                    drv_thr = st.number_input("Threshold", value=0.0, step=0.5, key="drv_thr")
+                with d4:
+                    derived_target_name = st.text_input("New target name", value="target_flag", key="drv_name").strip() or "target_flag"
+                only_pos = st.checkbox(
+                    f"Filter to rows where `{src_col} > 0` first (Stage 2 conditional model)",
+                    value=False,
+                    key="drv_filter",
+                )
+                try:
+                    work_df = derive_binary_target(
+                        df,
+                        source_col=src_col,
+                        operator=drv_op,
+                        threshold=float(drv_thr),
+                        new_target_name=derived_target_name,
+                        filter_col=src_col if only_pos else None,
+                        filter_gt=0.0 if only_pos else None,
+                        drop_source_cols=[src_col],
+                    )
+                    pos_rate = float(work_df[derived_target_name].mean()) * 100.0
+                    st.caption(
+                        f"Derived `{derived_target_name}` = (`{src_col} {drv_op} {drv_thr}`) → "
+                        f"**{len(work_df):,} rows**, **{pos_rate:.1f}% positive** (dropped `{src_col}` to prevent leakage)."
+                    )
+                except DataValidationError as exc:
+                    st.error(str(exc))
+                    derived_target_name = None
+
+    detected_dates = detect_date_columns(work_df)
+    target_options = ["(Auto-detect)"] + list(work_df.columns)
+    default_target_idx = (
+        target_options.index(derived_target_name)
+        if derived_target_name and derived_target_name in target_options
+        else 0
+    )
+
     c1, c2, c3 = st.columns([2, 2, 1.5])
     with c1:
         target_choice = st.selectbox(
             "Target column",
-            options=["(Auto-detect)"] + list(df.columns),
+            options=target_options,
+            index=default_target_idx,
         )
     with c2:
-        time_options = ["(None)"] + list(df.columns)
-        default_time_idx = (1 + list(df.columns).index(detected_dates[0])) if detected_dates else 0
+        time_options = ["(None)"] + list(work_df.columns)
+        default_time_idx = (1 + list(work_df.columns).index(detected_dates[0])) if detected_dates else 0
         time_choice = st.selectbox(
             "Time column (optional)",
             options=time_options,
@@ -730,19 +839,33 @@ def main() -> None:
             help="Chronologically split train/test and use TimeSeriesSplit CV.",
         )
 
-    with st.expander("Override Controls (optional)", expanded=False):
-        feature_candidates = [c for c in df.columns if c != target_choice]
+    # Pre-launch / post-outcome leakage gate
+    exclude_target = {target_choice} if target_choice != "(Auto-detect)" else set()
+    suspect_post_outcome = detect_post_outcome_columns(list(work_df.columns), exclude=exclude_target)
+    if suspect_post_outcome:
+        st.warning(
+            "**Possible post-outcome / future-leakage columns detected:** "
+            + ", ".join(f"`{c}`" for c in suspect_post_outcome)
+            + ". If you are predicting **before launch**, drop them in **Override Controls** below."
+        )
+
+    with st.expander("Override Controls / Known-at-Launch Gate", expanded=bool(suspect_post_outcome)):
+        feature_candidates = [c for c in work_df.columns if c != target_choice]
+        default_drop = [
+            c for c in st.session_state.get("override_drop", []) if c in feature_candidates
+        ]
+        drop_cols = st.multiselect(
+            "Force drop columns (e.g. post-outcome fields not known at launch)",
+            options=feature_candidates,
+            default=default_drop,
+            key="override_drop",
+            help="Tip: drop fields like Votes, Aggregate rating, Rating color, Rating text when predicting for a new launch.",
+        )
         keep_cols = st.multiselect(
             "Keep flagged columns (override leakage/ID blocks)",
             options=feature_candidates,
             default=[c for c in st.session_state.get("override_keep", []) if c in feature_candidates],
             key="override_keep",
-        )
-        drop_cols = st.multiselect(
-            "Force drop columns",
-            options=feature_candidates,
-            default=[c for c in st.session_state.get("override_drop", []) if c in feature_candidates],
-            key="override_drop",
         )
 
     run_clicked = st.button("Run AI Data Scientist", type="primary", width="stretch")
@@ -779,7 +902,7 @@ def main() -> None:
                 random_state=int(random_state),
             )
             artifact = orch.run(
-                df=df,
+                df=work_df,
                 problem=problem,
                 dataset_name=uploaded.name,
                 selected_target=selected_target,

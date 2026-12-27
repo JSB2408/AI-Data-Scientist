@@ -161,6 +161,11 @@ class RunState(BaseModel):
     dataset_name: str = ""
     numeric_text_columns: list[str] = Field(default_factory=list)
     date_columns: list[str] = Field(default_factory=list)
+    multilabel_columns: list[str] = Field(default_factory=list)
+    geo_columns: list[str] = Field(default_factory=list)
+    post_outcome_warnings: list[str] = Field(default_factory=list)
+    currency_warnings: list[str] = Field(default_factory=list)
+    insight_cards: list[dict[str, str]] = Field(default_factory=list)
     feature_importances: list[dict[str, Any]] = Field(default_factory=list)
     feature_importance_method: str = ""
     input_schema: dict[str, Any] = Field(default_factory=dict)

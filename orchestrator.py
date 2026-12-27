@@ -178,6 +178,12 @@ class Orchestrator:
         # 6. Single holdout test evaluation — ONCE, at the end
         active_dates = [c for c in state.date_columns if c in state.features]
         active_num_text = [c for c in state.numeric_text_columns if c in state.features]
+        active_multilabel = [c for c in state.multilabel_columns if c in state.features]
+        active_geo = (
+            list(state.geo_columns)
+            if len(state.geo_columns) == 2 and all(c in state.features for c in state.geo_columns)
+            else []
+        )
         test_score, baseline_test_score = evaluate_once_on_test(
             fitted_pipeline=fitted_pipeline,
             X_train=X_train[state.features],
@@ -188,6 +194,8 @@ class Orchestrator:
             cleaning_plan=state.cleaning_plan,
             numeric_text_cols=active_num_text,
             date_cols=active_dates,
+            multilabel_cols=active_multilabel,
+            geo_cols=active_geo,
             random_state=self.random_state,
         )
         state.test_score = test_score

@@ -543,6 +543,10 @@ def profile_dataframe(
     high_missing_cols = [c for c, pct in missing_pct.items() if pct >= 50.0]
     empty_cols = [c for c, pct in missing_pct.items() if pct == 100.0]
     constant_cols = [c for c, u in nunique.items() if u <= 1]
+    multilabel_cols = detect_multilabel_columns(df, exclude=exclude)
+    geo_cols = detect_geo_columns(df, exclude=exclude)
+    currency_warns = detect_mixed_currency_warnings(df, exclude=exclude)
+    post_outcome_cols = detect_post_outcome_columns(list(df.columns), exclude=exclude)
 
     return {
         "n_rows": int(n_rows),
@@ -555,9 +559,150 @@ def profile_dataframe(
         "categorical_summary": categorical_summary,
         "numeric_text_columns": numeric_text_cols,
         "date_columns": date_cols,
+        "multilabel_columns": multilabel_cols,
+        "geo_columns": geo_cols,
+        "currency_warnings": currency_warns,
+        "post_outcome_columns": post_outcome_cols,
         "high_missing_columns": high_missing_cols,
         "empty_columns": empty_cols,
         "constant_columns": constant_cols,
         "target_info": target_info,
         "top_correlations": correlations,
     }
+
+
+_ADDRESS_HINT_RE = re.compile(r"(address|street|road|locality|verbose|description|summary|comment|notes|review|url|link)", re.IGNORECASE)
+_COST_HINT_RE = re.compile(r"(cost|price|salary|revenue|amount|fee|fare|income|spend|budget|wage)", re.IGNORECASE)
+_CURRENCY_HINT_RE = re.compile(r"(currency|curr\b|country)", re.IGNORECASE)
+_POST_OUTCOME_RE = re.compile(
+    r"(^votes$|\bvotes\b|aggregate.?rating|rating.?color|rating.?text|review.?count|"
+    r"num.?reviews|\bstars\b|final.?score|outcome|churn.?date|cancel.?date|cancellation|"
+    r"refund|terminated|attrition.?reason|status.?after|post.?)",
+    re.IGNORECASE,
+)
+
+
+def detect_multilabel_columns(df: pd.DataFrame, exclude: set[str] | None = None) -> list[str]:
+    """Detect short comma-separated tag columns (e.g. 'French, Japanese, Desserts')."""
+    exclude = exclude or set()
+    detected: list[str] = []
+    for col in df.columns:
+        if col in exclude or _ADDRESS_HINT_RE.search(col):
+            continue
+        series = df[col]
+        if not (pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)):
+            continue
+        non_null = series.dropna().astype(str).str.strip()
+        non_null = non_null[non_null != ""]
+        if len(non_null) < 10:
+            continue
+        sample = non_null.head(300)
+        comma_frac = float(sample.str.contains(",", regex=False).mean())
+        if comma_frac < 0.25:
+            continue
+        avg_len = float(sample.str.len().mean())
+        avg_tags = float(sample.str.count(",").mean() + 1.0)
+        # Ensure concise tag lists rather than prose or mailing addresses
+        if avg_len <= 70 and avg_tags <= 7.0 and not sample.str.contains(r"\d{3,}", regex=True).mean() > 0.2:
+            detected.append(col)
+    return detected
+
+
+def detect_geo_columns(df: pd.DataFrame, exclude: set[str] | None = None) -> list[str]:
+    """Detect a (latitude, longitude) numeric column pair if present."""
+    exclude = exclude or set()
+    lat_col: str | None = None
+    lon_col: str | None = None
+    for col in df.columns:
+        if col in exclude or not pd.api.types.is_numeric_dtype(df[col]):
+            continue
+        low = col.strip().lower()
+        s = df[col].dropna()
+        if s.empty:
+            continue
+        if ("lat" in low and "plat" not in low and "flat" not in low) and s.between(-90, 90).mean() >= 0.95:
+            lat_col = col
+        elif ("lon" in low or "lng" in low) and s.between(-180, 180).mean() >= 0.95:
+            lon_col = col
+    if lat_col and lon_col and lat_col != lon_col:
+        return [lat_col, lon_col]
+    return []
+
+
+def detect_mixed_currency_warnings(df: pd.DataFrame, exclude: set[str] | None = None) -> list[str]:
+    """Warn when numeric cost/price columns sit alongside multiple currencies or countries."""
+    exclude = exclude or set()
+    unit_cols = [
+        c for c in df.columns
+        if c not in exclude and _CURRENCY_HINT_RE.search(c) and df[c].nunique(dropna=True) >= 2
+    ]
+    if not unit_cols:
+        return []
+    cost_cols = [
+        c for c in df.columns
+        if c not in exclude and pd.api.types.is_numeric_dtype(df[c]) and _COST_HINT_RE.search(c)
+    ]
+    warnings: list[str] = []
+    for cc in cost_cols:
+        u_list = ", ".join(f"'{u}' ({df[u].nunique(dropna=True)} values)" for u in unit_cols[:2])
+        warnings.append(
+            f"Column '{cc}' may mix different currencies/scales alongside {u_list}. "
+            "Raw numeric comparisons across countries can mislead the model."
+        )
+    return warnings
+
+
+def detect_post_outcome_columns(columns: list[str], exclude: set[str] | None = None) -> list[str]:
+    """Flag column names that commonly represent post-launch / post-outcome measurements."""
+    exclude = exclude or set()
+    flagged: list[str] = []
+    for col in columns:
+        if col in exclude:
+            continue
+        if _POST_OUTCOME_RE.search(col.strip()):
+            flagged.append(col)
+    return flagged
+
+
+def derive_binary_target(
+    df: pd.DataFrame,
+    source_col: str,
+    operator: str,
+    threshold: float,
+    new_target_name: str,
+    filter_col: str | None = None,
+    filter_gt: float | None = None,
+    drop_source_cols: list[str] | None = None,
+) -> pd.DataFrame:
+    """Create a derived binary target column (e.g. 'Aggregate rating > 0' or '>= 3.5').
+
+    Optionally filters rows first (e.g. only rows where 'Aggregate rating > 0') and drops
+    source/outcome columns so the model cannot leak the answer.
+    """
+    if source_col not in df.columns:
+        raise DataValidationError(f"Source column '{source_col}' not found in dataset.")
+    out = df.copy()
+    if filter_col and filter_col in out.columns and filter_gt is not None:
+        fvals = pd.to_numeric(out[filter_col], errors="coerce")
+        out = out.loc[fvals > float(filter_gt)].copy()
+
+    vals = pd.to_numeric(out[source_col], errors="coerce")
+    valid = vals.notna()
+    out = out.loc[valid].copy()
+    vals = vals.loc[valid]
+
+    if operator == ">":
+        out[new_target_name] = (vals > float(threshold)).astype(int)
+    elif operator == ">=":
+        out[new_target_name] = (vals >= float(threshold)).astype(int)
+    elif operator == "<":
+        out[new_target_name] = (vals < float(threshold)).astype(int)
+    elif operator == "<=":
+        out[new_target_name] = (vals <= float(threshold)).astype(int)
+    else:
+        raise DataValidationError(f"Unsupported comparison operator '{operator}'.")
+
+    to_drop = [c for c in (drop_source_cols or [source_col]) if c in out.columns and c != new_target_name]
+    if to_drop:
+        out = out.drop(columns=to_drop)
+    return out.reset_index(drop=True)

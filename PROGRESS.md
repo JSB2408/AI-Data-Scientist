@@ -42,3 +42,19 @@
 - Added `core/predict.py`: training `input_schema` builder, scoring DataFrame validator (hard error on missing required columns; warnings for extra cols, high missingness, unseen categories, out-of-range numerics), and batch/single-row prediction with threshold support and confidence scores.
 - Expanded `app.py` with **Diagnostics & Error Analysis** and **Predict on New Data** tabs (Batch Upload + Single-Row Form + downloadable CSV).
 - Added `tests/test_quick_wins.py`. Full test suite passed: **28 passed, 0 failed**.
+
+## Part 1 Real-World Fixes (Validated on Zomato-like Data)
+- **Target Framing**: Fixed `agents/framer.py` to strip `Given ...` / `using ...` input clauses before matching targets and to detect derived binary threshold questions instead of guessing input columns like `Price range`. Added `core/data.py:derive_binary_target(...)` + UI **Build Derived Binary Target** expander (supports Stage 1 `rating > 0` and Stage 2 filtered `rating >= 3.5`).
+- **Real-World Leakage & Audit**:
+  - Added semantic post-outcome column detection (`Votes`, `Aggregate rating`, `Rating color`, `Rating text`, etc.) and UI **Known-at-Launch Gate**.
+  - Added mixed-currency / scale warning (`Average Cost for two` + `Currency` / `Country Code`).
+  - Added 2-column pairwise composite leakage detection in `core/audit.py` (catches `Cost + Country Code -> Price range`).
+  - Fixed `agents/auditor.py` so dropped IDs, constants, >90% missing, and user-dropped columns are ALWAYS listed in Leakage Audit (no longer hidden).
+  - Checked ALL non-baseline models for overfitting (`>= 0.08` medium, `>= 0.12` high for classification; `>= 0.20` medium, `>= 0.30` high for regression).
+- **Feature Engineering & Speed**:
+  - Added `MultiLabelTagEncoder` (comma-separated tag columns like `Cuisines` -> count + top 15 binary flags) and `GeoDensityTransformer` (`BallTree` haversine density 1km/5km/5th-nearest, training-only, self-excluding).
+  - Tightened tuning budget (`max_iter=100, early_stopping=True` on `HistGradientBoosting*`, `n_estimators=100` on RF, `max_categories=30` on `OneHotEncoder`, `n_iter_search=4`). Kept standalone script exporter in sync.
+- **Visualizations & Insights**:
+  - Added `core/charts.py` with theme-aware interactive Altair charts (transparent backgrounds, hover tooltips, direct value labels, **Effect Direction** plot showing *how* the top driver moves the target).
+  - Upgraded `agents/analyst.py` and `app.py` with structured **Insight Cards** naming exact constant columns, post-outcome risks, currency warnings, and auto-engineered features.
+- Added `tests/test_part1_fixes.py`. Full test suite: **34 passed, 0 failed** (faster than previous 28-test run: 107.9s vs 126.8s).
