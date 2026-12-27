@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & Environment
+.env
+.streamlit/secrets.toml
+
+# Local outputs & uploads
+artifacts/
+outputs/
+*.joblib
+*.pkl
+tmp/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
