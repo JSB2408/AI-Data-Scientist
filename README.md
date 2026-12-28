@@ -1,11 +1,13 @@
 # AI Data Scientist
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Streamlit%20App-FF4B4B?logo=streamlit&logoColor=white)](https://aidatascientist.streamlit.app/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-App-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![scikit-learn](https://img.shields.io/badge/scikit--learn-Pipeline-F7931E?logo=scikitlearn&logoColor=white)](https://scikit-learn.org/)
 [![Tests](https://img.shields.io/badge/Tests-34%20Passed-14b8a6)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+> **Try it live:** **[aidatascientist.streamlit.app](https://aidatascientist.streamlit.app/)**
+>
 > **Upload a CSV or Excel dataset, describe what you want to predict, and watch seven specialized AI agents frame, clean, engineer features, audit for data leakage, train models, diagnose errors, score new rows, and export a reproducible pipeline.**
 
 Works **with Gemini (`google-genai`)** or **100% locally with no API key** using deterministic rule-based fallbacks.
