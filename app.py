@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
+
+SAMPLE_DATA_PATH = Path(__file__).resolve().parent / "data" / "churn_with_leak.csv"
+SAMPLE_PROBLEM_TEXT = "Predict which customers will churn"
+SAMPLE_NOTE_TEXT = (
+    "Sample: which customers will leave? One column in this data secretly gives away "
+    "the answer. Run it and check the Leakage Audit tab."
+)
 
 from agents.llm import LLMClient
 from core.charts import (
@@ -721,18 +729,41 @@ def main() -> None:
         type=["csv", "xlsx", "xls"],
     )
 
-    if uploaded is None:
-        st.info(
-            "Upload a `.csv`, `.xlsx`, or `.xls` file to get started. "
-            "Try one of the sample datasets in `data/` if you're testing locally."
-        )
-        return
+    using_sample = False
+    if uploaded is not None:
+        # User uploaded their own file: prefer it and clear sample mode + sample problem text
+        if st.session_state.get("use_sample_data"):
+            st.session_state["use_sample_data"] = False
+            st.session_state["problem_text"] = ""
+        file_bytes = uploaded.getvalue()
+        dataset_name = uploaded.name
+    else:
+        if not st.session_state.get("use_sample_data"):
+            if st.button("No dataset? Try with sample data"):
+                st.session_state["use_sample_data"] = True
+                st.session_state["problem_text"] = SAMPLE_PROBLEM_TEXT
+                st.rerun()
 
-    file_bytes = uploaded.getvalue()
+        if not st.session_state.get("use_sample_data"):
+            st.info(
+                "Upload a `.csv`, `.xlsx`, or `.xls` file to get started, "
+                "or click the button above to try the sample churn dataset."
+            )
+            return
+
+        try:
+            file_bytes = SAMPLE_DATA_PATH.read_bytes()
+        except OSError:
+            st.session_state["use_sample_data"] = False
+            st.error("Sample dataset `data/churn_with_leak.csv` could not be found.")
+            return
+        dataset_name = SAMPLE_DATA_PATH.name
+        using_sample = True
+
     file_sig = hashlib.sha256(file_bytes).hexdigest()[:16]
 
     try:
-        df = _cached_load_table(file_bytes, uploaded.name)
+        df = _cached_load_table(file_bytes, dataset_name)
     except DataValidationError as exc:
         st.error(str(exc))
         return
@@ -748,7 +779,9 @@ def main() -> None:
         st.session_state["override_keep"] = []
         st.session_state["override_drop"] = []
 
-    st.success(f"Loaded **{uploaded.name}** — {len(df):,} rows × {len(df.columns)} columns.")
+    st.success(f"Loaded **{dataset_name}** — {len(df):,} rows × {len(df.columns)} columns.")
+    if using_sample:
+        st.info(SAMPLE_NOTE_TEXT)
     if len(df) > int(max_rows):
         st.info(
             f"This file has {len(df):,} rows; {int(max_rows):,} rows will be deterministically sampled for training."
@@ -758,10 +791,12 @@ def main() -> None:
         st.dataframe(df.head(20), width="stretch")
 
     st.subheader("Configure Run")
+    st.session_state.setdefault("problem_text", "")
     problem = st.text_area(
         "Describe your problem",
         placeholder="e.g., Predict whether a restaurant will get rated (Aggregate rating > 0) or score >= 3.5.",
         height=90,
+        key="problem_text",
     )
 
     # Optional: Derive a binary threshold target (e.g., Aggregate rating > 0, or >= 3.5 given > 0)
@@ -904,7 +939,7 @@ def main() -> None:
             artifact = orch.run(
                 df=work_df,
                 problem=problem,
-                dataset_name=uploaded.name,
+                dataset_name=dataset_name,
                 selected_target=selected_target,
                 selected_time_column=selected_time,
                 use_time_split=bool(use_time_split) if selected_time else False,
