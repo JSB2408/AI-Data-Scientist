@@ -201,6 +201,19 @@ def _inject_theme() -> None:
             transform: translateY(-2px);
             border-color: rgba(45, 212, 191, 0.32);
         }
+        div[data-testid="stMetricLabel"] p {
+            font-size: 0.82rem !important;
+            color: #94a3b8 !important;
+        }
+        div[data-testid="stMetricValue"],
+        div[data-testid="stMetricValue"] > div {
+            font-size: 1.48rem !important;
+            line-height: 1.28 !important;
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: unset !important;
+            word-break: break-word !important;
+        }
         div[data-testid="stVerticalBlockBorderWrapper"] {
             border-radius: 12px !important;
             border-color: rgba(148, 163, 184, 0.13) !important;
@@ -739,8 +752,8 @@ def _render_results(artifact: RunArtifact) -> None:
     st.divider()
     st.header("Results")
 
-    # Key metrics banner
-    c1, c2, c3, c4 = st.columns(4)
+    # Key metrics banner (give Winning Model extra width so names never truncate)
+    c1, c2, c3, c4 = st.columns([1.0, 0.9, 1.45, 0.85])
     delta_str = None
     delta_color = "normal"
     if state.test_score is not None and state.baseline_test_score is not None:
@@ -758,7 +771,8 @@ def _render_results(artifact: RunArtifact) -> None:
         f"Baseline {state.metric_name}",
         f"{state.baseline_test_score:.4f}" if state.baseline_test_score is not None else "—",
     )
-    c3.metric("Winning Model", str(state.best_model or "—"))
+    pretty_model = str(state.best_model).replace("_", " ").title() if state.best_model else "—"
+    c3.metric("Winning Model", pretty_model)
     c4.metric(
         "Features Kept / Dropped",
         f"{len(state.features)} / {len(state.dropped)}",
