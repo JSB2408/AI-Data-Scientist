@@ -63,7 +63,231 @@ st.set_page_config(
     page_title="AI Data Scientist",
     page_icon="🔬",
     layout="wide",
+    initial_sidebar_state="auto",
 )
+
+
+def _inject_theme() -> None:
+    """Apply subtle, minimal dark-UI polish and calm entrance/hover animations."""
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+        @keyframes fadeInUp {
+            from { opacity: 0; transform: translateY(8px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes pulseDot {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.45; transform: scale(0.88); }
+        }
+
+        html, body, [class*="css"] {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        }
+
+        /* Clean, breathable page container */
+        .block-container {
+            max-width: 1180px;
+            padding-top: 2.2rem;
+            padding-bottom: 3rem;
+            animation: fadeInUp 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+
+        /* Subtle hero title & divider */
+        h1 {
+            font-weight: 700 !important;
+            letter-spacing: -0.03em !important;
+            font-size: 2.2rem !important;
+            margin-bottom: 0.15rem !important;
+        }
+        h2, h3 {
+            font-weight: 600 !important;
+            letter-spacing: -0.015em !important;
+        }
+        .app-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            padding: 4px 11px;
+            border-radius: 999px;
+            background: rgba(20, 184, 166, 0.10);
+            border: 1px solid rgba(45, 212, 191, 0.28);
+            color: #5eead4;
+            font-size: 0.74rem;
+            font-weight: 500;
+            letter-spacing: 0.02em;
+            margin-bottom: 0.55rem;
+            animation: fadeInUp 0.35s ease both;
+        }
+        .status-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: #2dd4bf;
+            display: inline-block;
+            animation: pulseDot 2.4s ease-in-out infinite;
+        }
+        .status-dot.muted {
+            background: #94a3b8;
+        }
+        .sidebar-status {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 9px 12px;
+            border-radius: 10px;
+            background: rgba(148, 163, 184, 0.07);
+            border: 1px solid rgba(148, 163, 184, 0.14);
+            font-size: 0.84rem;
+            color: #e2e8f0;
+            margin-bottom: 1rem;
+        }
+
+        /* Minimal 3-step empty-state guide */
+        .step-strip {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 12px;
+            margin-top: 1.25rem;
+            animation: fadeInUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .step-card {
+            padding: 14px 16px;
+            border-radius: 12px;
+            background: rgba(17, 24, 39, 0.55);
+            border: 1px solid rgba(148, 163, 184, 0.12);
+            transition: transform 0.2s ease, border-color 0.2s ease, background 0.2s ease;
+        }
+        .step-card:hover {
+            transform: translateY(-2px);
+            border-color: rgba(45, 212, 191, 0.35);
+            background: rgba(17, 24, 39, 0.8);
+        }
+        .step-num {
+            font-size: 0.72rem;
+            font-weight: 600;
+            color: #2dd4bf;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            margin-bottom: 4px;
+        }
+        .step-title {
+            font-size: 0.94rem;
+            font-weight: 600;
+            color: #f1f5f9;
+            margin-bottom: 3px;
+        }
+        .step-desc {
+            font-size: 0.81rem;
+            color: #94a3b8;
+            line-height: 1.45;
+        }
+        @media (max-width: 720px) {
+            .step-strip { grid-template-columns: 1fr; }
+        }
+
+        /* Metric cards & bordered containers */
+        div[data-testid="stMetric"] {
+            padding: 14px 16px;
+            border-radius: 12px;
+            background: rgba(17, 24, 39, 0.55);
+            border: 1px solid rgba(148, 163, 184, 0.13);
+            transition: transform 0.2s ease, border-color 0.2s ease;
+            animation: fadeInUp 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        div[data-testid="stMetric"]:hover {
+            transform: translateY(-2px);
+            border-color: rgba(45, 212, 191, 0.32);
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"] {
+            border-radius: 12px !important;
+            border-color: rgba(148, 163, 184, 0.13) !important;
+            background: rgba(17, 24, 39, 0.42);
+            transition: border-color 0.2s ease, transform 0.2s ease;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+            border-color: rgba(45, 212, 191, 0.28) !important;
+        }
+
+        /* File uploader dropzone */
+        section[data-testid="stFileUploaderDropzone"] {
+            border-radius: 14px;
+            border: 1.5px dashed rgba(148, 163, 184, 0.28);
+            background: rgba(17, 24, 39, 0.45);
+            padding: 1.35rem 1.25rem;
+            transition: border-color 0.22s ease, background 0.22s ease;
+        }
+        section[data-testid="stFileUploaderDropzone"]:hover {
+            border-color: rgba(45, 212, 191, 0.65);
+            background: rgba(20, 184, 166, 0.05);
+        }
+
+        /* Buttons — refined transitions, subtle hover lift */
+        .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {
+            border-radius: 10px !important;
+            font-weight: 500 !important;
+            transition: transform 0.16s ease, box-shadow 0.2s ease, border-color 0.2s ease, background-color 0.2s ease !important;
+        }
+        .stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+        }
+        .stButton > button:active, .stDownloadButton > button:active, .stFormSubmitButton > button:active {
+            transform: scale(0.985);
+        }
+        .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {
+            background: linear-gradient(135deg, #0d9488 0%, #14b8a6 100%) !important;
+            color: #042f2e !important;
+            border: none !important;
+            font-weight: 600 !important;
+            padding: 0.6rem 1.2rem !important;
+        }
+        .stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {
+            box-shadow: 0 8px 24px rgba(20, 184, 166, 0.28) !important;
+        }
+
+        /* Minimal clean tabs with smooth fade */
+        div[data-testid="stTabs"] button[role="tab"] {
+            font-size: 0.88rem !important;
+            font-weight: 500 !important;
+            padding: 0.5rem 0.2rem !important;
+            transition: color 0.18s ease !important;
+        }
+        div[data-testid="stTabs"] div[role="tabpanel"] {
+            animation: fadeInUp 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+            padding-top: 0.65rem;
+        }
+
+        /* Subtle expanders & alerts */
+        details[data-testid="stExpander"] {
+            border-radius: 12px !important;
+            border-color: rgba(148, 163, 184, 0.14) !important;
+            background: rgba(17, 24, 39, 0.35);
+            transition: border-color 0.2s ease;
+        }
+        details[data-testid="stExpander"]:hover {
+            border-color: rgba(148, 163, 184, 0.28) !important;
+        }
+        div[data-testid="stAlert"] {
+            border-radius: 10px !important;
+            border: 1px solid rgba(148, 163, 184, 0.14) !important;
+            animation: fadeInUp 0.3s ease both;
+        }
+
+        /* Respect accessibility motion preferences */
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -696,19 +920,27 @@ def _render_results(artifact: RunArtifact) -> None:
 
 
 def main() -> None:
-    st.title("AI Data Scientist")
-    st.caption(
-        "Upload a CSV or Excel dataset and describe the problem. Seven agents frame, analyze, clean, "
-        "engineer features, audit for leakage, train models, diagnose errors, and predict on new data."
-    )
+    _inject_theme()
 
     llm_ok, llm_label = _llm_status_label()
+    st.markdown(
+        '<div class="app-pill"><span class="status-dot"></span>7-Agent Tabular ML · Leak-Free Pipeline</div>',
+        unsafe_allow_html=True,
+    )
+    st.title("AI Data Scientist")
+    st.caption(
+        "Upload a spreadsheet and describe your goal — get cleaned features, leakage checks, "
+        "interactive diagnostics, live predictions, and reproducible code."
+    )
+
     with st.sidebar:
-        st.header("Run Settings")
-        if llm_ok:
-            st.success(llm_label)
-        else:
-            st.info(llm_label)
+        st.subheader("Run Settings")
+        dot_cls = "status-dot" if llm_ok else "status-dot muted"
+        clean_label = llm_label.replace("`", "")
+        st.markdown(
+            f'<div class="sidebar-status"><span class="{dot_cls}"></span><span>{clean_label}</span></div>',
+            unsafe_allow_html=True,
+        )
         max_rows = st.number_input(
             "Max rows to sample (speed cap)",
             min_value=100,
@@ -720,8 +952,7 @@ def main() -> None:
         random_state = st.number_input("Random seed", min_value=0, max_value=9999, value=42, step=1)
         st.divider()
         st.caption(
-            "Safeguards: test set split before fitting; no raw rows sent to LLM; "
-            "no LLM-generated code executed."
+            "Safeguards: holdout split before fitting · summaries only to LLM · zero LLM code execution."
         )
 
     uploaded = st.file_uploader(
@@ -745,9 +976,27 @@ def main() -> None:
                 st.rerun()
 
         if not st.session_state.get("use_sample_data"):
-            st.info(
-                "Upload a `.csv`, `.xlsx`, or `.xls` file to get started, "
-                "or click the button above to try the sample churn dataset."
+            st.markdown(
+                """
+                <div class="step-strip">
+                    <div class="step-card">
+                        <div class="step-num">Step 01</div>
+                        <div class="step-title">Upload your table</div>
+                        <div class="step-desc">Drop any CSV or Excel file (up to 25 MB), or load the sample churn dataset above.</div>
+                    </div>
+                    <div class="step-card">
+                        <div class="step-num">Step 02</div>
+                        <div class="step-title">Describe the goal</div>
+                        <div class="step-desc">Write what you want to predict in plain English — or build a derived yes/no target.</div>
+                    </div>
+                    <div class="step-card">
+                        <div class="step-num">Step 03</div>
+                        <div class="step-title">Audit, score &amp; export</div>
+                        <div class="step-desc">Inspect leakage checks, tune thresholds, score new rows, and download reproducing code.</div>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
             return
 
@@ -779,9 +1028,20 @@ def main() -> None:
         st.session_state["override_keep"] = []
         st.session_state["override_drop"] = []
 
-    st.success(f"Loaded **{dataset_name}** — {len(df):,} rows × {len(df.columns)} columns.")
     if using_sample:
+        msg_col, clear_col = st.columns([5, 1.1])
+        with msg_col:
+            st.success(f"Loaded **{dataset_name}** — {len(df):,} rows × {len(df.columns)} columns.")
+        with clear_col:
+            if st.button("Clear sample", width="stretch"):
+                st.session_state["use_sample_data"] = False
+                st.session_state["problem_text"] = ""
+                st.session_state.pop("run_artifact", None)
+                st.session_state.pop("last_file_sig", None)
+                st.rerun()
         st.info(SAMPLE_NOTE_TEXT)
+    else:
+        st.success(f"Loaded **{dataset_name}** — {len(df):,} rows × {len(df.columns)} columns.")
     if len(df) > int(max_rows):
         st.info(
             f"This file has {len(df):,} rows; {int(max_rows):,} rows will be deterministically sampled for training."
