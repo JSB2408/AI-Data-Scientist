@@ -106,23 +106,6 @@ def _inject_theme() -> None:
             font-weight: 600 !important;
             letter-spacing: -0.015em !important;
         }
-        .app-pill {
-            display: inline-flex;
-            align-items: center;
-            gap: 7px;
-            padding: 5px 12px;
-            border-radius: 999px;
-            background: rgba(20, 184, 166, 0.10);
-            border: 1px solid rgba(45, 212, 191, 0.28);
-            color: #5eead4;
-            font-size: 0.74rem;
-            font-weight: 500;
-            line-height: 1.25;
-            letter-spacing: 0.02em;
-            margin-top: 0.35rem;
-            margin-bottom: 0.65rem;
-            animation: fadeInUp 0.35s ease both;
-        }
         .status-dot {
             width: 7px;
             height: 7px;
@@ -939,10 +922,6 @@ def main() -> None:
     _inject_theme()
 
     llm_ok, llm_label = _llm_status_label()
-    st.markdown(
-        '<div class="app-pill"><span class="status-dot"></span>7-Agent Tabular ML · Leak-Free Pipeline</div>',
-        unsafe_allow_html=True,
-    )
     st.title("AI Data Scientist")
     st.caption(
         "Upload a spreadsheet and describe your goal — get cleaned features, leakage checks, "
