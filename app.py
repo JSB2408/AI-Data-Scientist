@@ -87,10 +87,10 @@ def _inject_theme() -> None:
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
         }
 
-        /* Clean, breathable page container */
+        /* Clean, breathable page container (clears Streamlit fixed top bar) */
         .block-container {
             max-width: 1180px;
-            padding-top: 2.2rem;
+            padding-top: 4.5rem !important;
             padding-bottom: 3rem;
             animation: fadeInUp 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
         }
@@ -110,15 +110,17 @@ def _inject_theme() -> None:
             display: inline-flex;
             align-items: center;
             gap: 7px;
-            padding: 4px 11px;
+            padding: 5px 12px;
             border-radius: 999px;
             background: rgba(20, 184, 166, 0.10);
             border: 1px solid rgba(45, 212, 191, 0.28);
             color: #5eead4;
             font-size: 0.74rem;
             font-weight: 500;
+            line-height: 1.25;
             letter-spacing: 0.02em;
-            margin-bottom: 0.55rem;
+            margin-top: 0.35rem;
+            margin-bottom: 0.65rem;
             animation: fadeInUp 0.35s ease both;
         }
         .status-dot {
